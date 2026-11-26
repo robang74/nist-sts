@@ -1,0 +1,4586 @@
+From 074d924e83eeca295b1b7f500f22354af90047e0 Mon Sep 17 00:00:00 2001
+From: AndreiBalan-dev <85957946+AndreiBalan-dev@users.noreply.github.com>
+Date: Fri, 23 Oct 2026 10:40:42 +0300
+Subject: [PATCH] Speed up assess without changing its output
+
+Keep each stream as packed 64-bit words and rewrite the counting in every
+test on top of them: popcounts for the frequency and run tests, one walk
+summary for CumulativeSums and both RandomExcursions tests, GF(2) ranks on
+packed rows, one m-bit window histogram per stream for NonOverlapping,
+Serial and ApproximateEntropy, bit-sliced Berlekamp-Massey for
+LinearComplexity, and a restructured smallft that keeps the arithmetic of
+every element. The readers load whole streams, the post-processing reads
+each results file once, and the makefile builds with -O3.
+
+Floating-point values that reach an output are computed with the original
+expressions in the original order, so every file under
+experiments/AlgorithmTesting is byte-identical for valid input.
+---
+ sts/include/decls.h                       |    3 +-
+ sts/include/defs.h                        |    1 +
+ sts/include/externs.h                     |    7 +-
+ sts/include/matrix.h                      |   17 +-
+ sts/include/utilities.h                   |   43 +
+ sts/makefile                              |   52 +-
+ sts/src/approximateEntropy.c              |   89 +-
+ sts/src/assess.c                          |  233 ++--
+ sts/src/blockFrequency.c                  |   60 +-
+ sts/src/cusum.c                           |   29 +-
+ sts/src/dfft.c                            | 1291 ++++++++-------------
+ sts/src/discreteFourierTransform.c        |   66 +-
+ sts/src/frequency.c                       |   11 +-
+ sts/src/linearComplexity.c                |  207 ++--
+ sts/src/longestRunOfOnes.c                |   89 +-
+ sts/src/matrix.c                          |  190 +--
+ sts/src/nonOverlappingTemplateMatchings.c |  237 ++--
+ sts/src/overlappingTemplateMatchings.c    |   95 +-
+ sts/src/patterns.c                        |   59 +
+ sts/src/randomExcursions.c                |   68 +-
+ sts/src/randomExcursionsVariant.c         |   28 +-
+ sts/src/rank.c                            |   60 +-
+ sts/src/runs.c                            |   30 +-
+ sts/src/serial.c                          |   70 +-
+ sts/src/universal.c                       |   83 +-
+ sts/src/utilities.c                       |  450 ++++++-
+ 26 files changed, 1985 insertions(+), 1583 deletions(-)
+ create mode 100644 sts/src/patterns.c
+
+diff --git a/sts/include/decls.h b/sts/include/decls.h
+index 3878dcf..a14467d 100644
+--- a/sts/include/decls.h
++++ b/sts/include/decls.h
+@@ -6,6 +6,7 @@
+  * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * */
+ 
+ BitSequence	*epsilon;				// BIT STREAM
++uint64_t	*epsilonWords;			// BIT STREAM, PACKED (see externs.h)
+ TP			tp;						// TEST PARAMETER STRUCTURE
+ FILE		*stats[NUMOFTESTS+1];	// FILE OUTPUT STREAM
+ FILE		*results[NUMOFTESTS+1];	// FILE OUTPUT STREAM
+@@ -18,4 +19,4 @@ char	generatorDir[NUMOFGENERATORS][20] = { "AlgorithmTesting", "LCG", "QCG1", "Q
+ 				
+ char	testNames[NUMOFTESTS+1][32] = { " ", "Frequency", "BlockFrequency", "CumulativeSums", "Runs", "LongestRun", "Rank",
+ 			"FFT", "NonOverlappingTemplate", "OverlappingTemplate", "Universal", "ApproximateEntropy", "RandomExcursions",
+-			"RandomExcursionsVariant", "Serial", "LinearComplexity" };
+\ No newline at end of file
++			"RandomExcursionsVariant", "Serial", "LinearComplexity" };
+diff --git a/sts/include/defs.h b/sts/include/defs.h
+index f13d3fb..815f576 100644
+--- a/sts/include/defs.h
++++ b/sts/include/defs.h
+@@ -2,6 +2,7 @@
+                        D E B U G G I N G  A I D E S
+  * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * */
+ 
++#include <stdint.h>
+ #include "config.h"
+ 
+ /* * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * *
+diff --git a/sts/include/externs.h b/sts/include/externs.h
+index dd874c7..7481689 100644
+--- a/sts/include/externs.h
++++ b/sts/include/externs.h
+@@ -6,6 +6,11 @@
+  * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * */
+ 
+ extern BitSequence	*epsilon;				// BIT STREAM
++
++/* epsilonWords is epsilon packed 64 bits per word: bit i of the stream is bit 63-i%64 of
++   word i/64. Bits from tp.n on are zero, and two more zero words follow the last one. */
++extern uint64_t		*epsilonWords;
++
+ extern TP			tp;						// TEST PARAMETER STRUCTURE
+ extern FILE			*stats[NUMOFTESTS+1];	// FILE OUTPUT STREAM
+ extern FILE			*results[NUMOFTESTS+1];	// FILE OUTPUT STREAM
+@@ -14,4 +19,4 @@ extern FILE			*summary;				// FILE OUTPUT STREAM
+ extern int			testVector[NUMOFTESTS+1];
+ 
+ extern char	generatorDir[NUMOFGENERATORS][20];
+-extern char	testNames[NUMOFTESTS+1][32];
+\ No newline at end of file
++extern char	testNames[NUMOFTESTS+1][32];
+diff --git a/sts/include/matrix.h b/sts/include/matrix.h
+index 1cf14d7..abf9b61 100644
+--- a/sts/include/matrix.h
++++ b/sts/include/matrix.h
+@@ -2,12 +2,11 @@
+        R A N K  A L G O R I T H M  F U N C T I O N  P R O T O T Y P E S 
+  * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * */
+ 
+-int				computeRank(int M, int Q, BitSequence **matrix);
+-void			perform_elementary_row_operations(int flag, int i, int M, int Q, BitSequence **A);
+-int				find_unit_element_and_swap(int flag, int i, int M, int Q, BitSequence **A);
+-int				swap_rows(int i, int index, int Q, BitSequence **A);
+-int				determine_rank(int m, int M, int Q, BitSequence **A);
+-BitSequence**	create_matrix(int M, int Q);
+-void			display_matrix(int M, int Q, BitSequence **m);
+-void			def_matrix(int M, int Q, BitSequence **m,int k);
+-void			delete_matrix(int M, BitSequence **matrix);
+\ No newline at end of file
++#ifndef _MATRIX_H_
++#define _MATRIX_H_
++
++#include <stdint.h>
++
++void	computeRanks(const uint64_t *a, const uint64_t *b, int *rankA, int *rankB);
++
++#endif
+diff --git a/sts/include/utilities.h b/sts/include/utilities.h
+index 303adf2..bbcca7a 100644
+--- a/sts/include/utilities.h
++++ b/sts/include/utilities.h
+@@ -2,6 +2,11 @@
+               U T I L I T Y  F U N C T I O N  P R O T O T Y P E S 
+  * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * */
+ 
++#ifndef _UTILITIES_H_
++#define _UTILITIES_H_
++
++#include <stdint.h>
++
+ int		displayGeneratorOptions();
+ int		generatorOptions(char** streamFile);
+ void	chooseTests();
+@@ -13,3 +18,41 @@ int		convertToBits(BYTE *x, int xBitLength, int bitsNeeded, int *num_0s, int *nu
+ void	openOutputStreams(int option);
+ void	invokeTestSuite(int option, char *streamFile);
+ void	nist_test_suite();
++
++/* Partial sums S_k of the +1/-1 walk over the current stream, k = 1..n */
++typedef struct _walkSummary {
++	int		S;					/* S_n */
++	int		sup, inf;			/* max and min of 0 and all S_k */
++	int		zeros;				/* number of k with S_k = 0 */
++	int		visits[19];			/* visits[x+9]: number of k with S_k = x */
++	int		cycles[6][8];		/* cycles[j][i]: cycles (runs between zeros) with j visits */
++								/* (5: five or more) to state i of -4..-1, 1..4 */
++} WalkSummary;
++
++int		sequenceOnes(void);
++int		rangeOnes(const uint64_t *w, long start, long len);
++int		popcountWords(const uint64_t *w, long count);
++const WalkSummary	*walkSummary(void);
++void	windowCounts(unsigned int *counts, long start, long count, int m);
++void	cyclicWindowCounts(unsigned int *counts, int m, int n);
++
++static inline int
++popcount64(uint64_t x)
++{
++	x = x - ((x >> 1) & 0x5555555555555555ULL);
++	x = (x & 0x3333333333333333ULL) + ((x >> 2) & 0x3333333333333333ULL);
++	x = (x + (x >> 4)) & 0x0F0F0F0F0F0F0F0FULL;
++	return (int)((x * 0x0101010101010101ULL) >> 56);
++}
++
++/* The 64 bits of a packed stream that start at bit pos, the first one on top */
++static inline uint64_t
++bitWindow(const uint64_t *w, long pos)
++{
++	const uint64_t	*p = w + (pos >> 6);
++	int				s = (int)(pos & 63);
++
++	return (p[0] << s) | ((p[1] >> 1) >> (63 - s));
++}
++
++#endif
+diff --git a/sts/makefile b/sts/makefile
+index 7ff2cd5..0b6fb05 100644
+--- a/sts/makefile
++++ b/sts/makefile
+@@ -1,5 +1,5 @@
+ CC = /usr/bin/gcc
+-GCCFLAGS = -c -Wall
++GCCFLAGS = -c -Wall -O3
+ ROOTDIR = .
+ SRCDIR = $(ROOTDIR)/src
+ OBJDIR = $(ROOTDIR)/obj
+@@ -13,60 +13,66 @@ OBJ = $(OBJDIR)/assess.o $(OBJDIR)/frequency.o $(OBJDIR)/blockFrequency.o \
+       $(OBJDIR)/approximateEntropy.o $(OBJDIR)/randomExcursions.o \
+       $(OBJDIR)/randomExcursionsVariant.o $(OBJDIR)/linearComplexity.o \
+       $(OBJDIR)/dfft.o $(OBJDIR)/cephes.o $(OBJDIR)/matrix.o \
+-      $(OBJDIR)/utilities.o $(OBJDIR)/generators.o $(OBJDIR)/genutils.o
++      $(OBJDIR)/utilities.o $(OBJDIR)/generators.o $(OBJDIR)/genutils.o \
++      $(OBJDIR)/patterns.o
+ 
+ assess: $(OBJ)
+ 	$(CC) -o $@ $(OBJ) -lm
+ 
+-$(OBJDIR)/assess.o: $(SRCDIR)/assess.c defs.h decls.h utilities.h
+-	$(CC) -o $@ -c $(SRCDIR)/assess.c
++$(OBJDIR)/assess.o: $(SRCDIR)/assess.c defs.h decls.h utilities.h cephes.h
++	$(CC) -o $@ -c -O3 $(SRCDIR)/assess.c
+ 
+-$(OBJDIR)/frequency.o: $(SRCDIR)/frequency.c defs.h externs.h
++$(OBJDIR)/frequency.o: $(SRCDIR)/frequency.c defs.h externs.h utilities.h
+ 	$(CC) -o $@ $(GCCFLAGS) $(SRCDIR)/frequency.c
+ 
+-$(OBJDIR)/blockFrequency.o: $(SRCDIR)/blockFrequency.c defs.h externs.h
++$(OBJDIR)/blockFrequency.o: $(SRCDIR)/blockFrequency.c defs.h externs.h utilities.h cephes.h
+ 	$(CC) -o $@ $(GCCFLAGS) $(SRCDIR)/blockFrequency.c
+ 
+-$(OBJDIR)/cusum.o: $(SRCDIR)/cusum.c defs.h externs.h
++$(OBJDIR)/cusum.o: $(SRCDIR)/cusum.c defs.h externs.h utilities.h cephes.h
+ 	$(CC) -o $@ $(GCCFLAGS) $(SRCDIR)/cusum.c
+ 
+-$(OBJDIR)/runs.o: $(SRCDIR)/runs.c defs.h externs.h
++$(OBJDIR)/runs.o: $(SRCDIR)/runs.c defs.h externs.h utilities.h cephes.h
+ 	$(CC) -o $@ $(GCCFLAGS) $(SRCDIR)/runs.c
+ 
+-$(OBJDIR)/longestRunOfOnes.o: $(SRCDIR)/longestRunOfOnes.c defs.h externs.h
++$(OBJDIR)/longestRunOfOnes.o: $(SRCDIR)/longestRunOfOnes.c defs.h externs.h utilities.h \
++        cephes.h
+ 	$(CC) -o $@ $(GCCFLAGS) $(SRCDIR)/longestRunOfOnes.c
+ 
+-$(OBJDIR)/rank.o: $(SRCDIR)/rank.c defs.h externs.h matrix.h
++$(OBJDIR)/rank.o: $(SRCDIR)/rank.c defs.h externs.h matrix.h cephes.h
+ 	$(CC) -o $@ $(GCCFLAGS) $(SRCDIR)/rank.c
+ 
+ $(OBJDIR)/discreteFourierTransform.o: $(SRCDIR)/discreteFourierTransform.c \
+-        defs.h externs.h utilities.h
++        defs.h externs.h utilities.h cephes.h
+ 	$(CC) -o $@ $(GCCFLAGS) $(SRCDIR)/discreteFourierTransform.c
+ 
+ $(OBJDIR)/nonOverlappingTemplateMatchings.o: \
+-        $(SRCDIR)/nonOverlappingTemplateMatchings.c defs.h externs.h utilities.h
++        $(SRCDIR)/nonOverlappingTemplateMatchings.c defs.h externs.h utilities.h cephes.h
+ 	$(CC) -o $@ $(GCCFLAGS) $(SRCDIR)/nonOverlappingTemplateMatchings.c
+ 
+ $(OBJDIR)/overlappingTemplateMatchings.o: \
+-        $(SRCDIR)/overlappingTemplateMatchings.c defs.h externs.h utilities.h
++        $(SRCDIR)/overlappingTemplateMatchings.c defs.h externs.h utilities.h cephes.h
+ 	$(CC) -o $@ $(GCCFLAGS) $(SRCDIR)/overlappingTemplateMatchings.c
+ 
+-$(OBJDIR)/universal.o: $(SRCDIR)/universal.c defs.h externs.h utilities.h
++$(OBJDIR)/universal.o: $(SRCDIR)/universal.c defs.h externs.h utilities.h cephes.h
+ 	$(CC) -o $@ $(GCCFLAGS) $(SRCDIR)/universal.c
+ 
+-$(OBJDIR)/approximateEntropy.o: $(SRCDIR)/approximateEntropy.c defs.h externs.h utilities.h
++$(OBJDIR)/approximateEntropy.o: $(SRCDIR)/approximateEntropy.c defs.h externs.h utilities.h \
++        cephes.h
+ 	$(CC) -o $@ $(GCCFLAGS) $(SRCDIR)/approximateEntropy.c
+ 
+-$(OBJDIR)/randomExcursions.o: $(SRCDIR)/randomExcursions.c defs.h externs.h
++$(OBJDIR)/randomExcursions.o: $(SRCDIR)/randomExcursions.c defs.h externs.h utilities.h \
++        cephes.h
+ 	$(CC) -o $@ $(GCCFLAGS) $(SRCDIR)/randomExcursions.c
+ 
+-$(OBJDIR)/randomExcursionsVariant.o: $(SRCDIR)/randomExcursionsVariant.c defs.h externs.h
++$(OBJDIR)/randomExcursionsVariant.o: $(SRCDIR)/randomExcursionsVariant.c defs.h externs.h \
++        utilities.h cephes.h
+ 	$(CC) -o $@ $(GCCFLAGS) $(SRCDIR)/randomExcursionsVariant.c
+ 
+-$(OBJDIR)/serial.o: $(SRCDIR)/serial.c defs.h externs.h
++$(OBJDIR)/serial.o: $(SRCDIR)/serial.c defs.h externs.h utilities.h cephes.h
+ 	$(CC) -o $@ $(GCCFLAGS) $(SRCDIR)/serial.c
+ 
+-$(OBJDIR)/linearComplexity.o: $(SRCDIR)/linearComplexity.c defs.h externs.h
++$(OBJDIR)/linearComplexity.o: $(SRCDIR)/linearComplexity.c defs.h externs.h utilities.h \
++        cephes.h
+ 	$(CC) -o $@ $(GCCFLAGS) $(SRCDIR)/linearComplexity.c
+ 
+ $(OBJDIR)/dfft.o: $(SRCDIR)/dfft.c
+@@ -75,17 +81,21 @@ $(OBJDIR)/dfft.o: $(SRCDIR)/dfft.c
+ $(OBJDIR)/matrix.o: $(SRCDIR)/matrix.c defs.h externs.h utilities.h matrix.h
+ 	$(CC) -o $@ $(GCCFLAGS) $(SRCDIR)/matrix.c
+ 
++$(OBJDIR)/patterns.o: $(SRCDIR)/patterns.c defs.h externs.h utilities.h
++	$(CC) -o $@ $(GCCFLAGS) $(SRCDIR)/patterns.c
++
+ $(OBJDIR)/genutils.o: $(SRCDIR)/genutils.c config.h genutils.h
+ 	$(CC) -o $@ $(GCCFLAGS) $(SRCDIR)/genutils.c
+ 
+ $(OBJDIR)/cephes.o: $(SRCDIR)/cephes.c cephes.h
+ 	$(CC) -o $@ $(GCCFLAGS) $(SRCDIR)/cephes.c
+ 
+-$(OBJDIR)/utilities.o: $(SRCDIR)/utilities.c defs.h externs.h utilities.h config.h
++$(OBJDIR)/utilities.o: $(SRCDIR)/utilities.c defs.h externs.h utilities.h config.h \
++        generators.h stat_fncs.h
+ 	$(CC) -o $@ $(GCCFLAGS) $(SRCDIR)/utilities.c
+ 
+ $(OBJDIR)/generators.o: $(SRCDIR)/generators.c defs.h externs.h utilities.h \
+-        config.h generators.h
++        config.h generators.h genutils.h
+ 	$(CC) -o $@ $(GCCFLAGS) $(SRCDIR)/generators.c
+ 
+ clean:
+diff --git a/sts/src/approximateEntropy.c b/sts/src/approximateEntropy.c
+index 8bf8e46..e104ab5 100644
+--- a/sts/src/approximateEntropy.c
++++ b/sts/src/approximateEntropy.c
+@@ -10,12 +10,24 @@
+                 A P P R O X I M A T E  E N T R O P Y   T E S T
+  * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * */
+ 
++#define TERMS	(1 << 14)
++
++/*
++ * One pass counts the cyclic (m+1)-bit patterns; the m-bit counts are their sums over the
++ * last bit. The terms P*log(P/n) of the sums are memoized per count P for the current n,
++ * and added in the original order.
++ */
+ void
+ ApproximateEntropy(int m, int n)
+ {
+-	int				i, j, k, r, blockSize, seqLength, powLen, index;
++	static unsigned int	*counts = NULL;
++	static long			countsSize = 0;
++	static double		*term = NULL;
++	static int			termN = -1;
++	int				i, r, blockSize, seqLength;
+ 	double			sum, numOfBlocks, ApEn[2], apen, chi_squared, p_value;
+-	unsigned int	*P;
++	unsigned int	*P, c;
++	long			size, v;
+ 	
+ 	fprintf(stats[TEST_APEN], "\t\t\tAPPROXIMATE ENTROPY TEST\n");
+ 	fprintf(stats[TEST_APEN], "\t\t--------------------------------------------\n");
+@@ -26,6 +38,38 @@ ApproximateEntropy(int m, int n)
+ 	seqLength = n;
+ 	r = 0;
+ 	
++	if ( (m < -1) || (m > 29) ) {
++		fprintf(stats[TEST_APEN], "ApEn:  Insufficient memory available.\n");
++		return;
++	}
++	/* counts of the (m+1)-bit patterns at 2^m.., then those of the m-bit patterns at 0.. */
++	size = m >= 0 ? 3L << m : 0;
++	if ( size > countsSize ) {
++		free(counts);
++		countsSize = size;
++		if ( (counts = (unsigned int *) malloc(size*sizeof(unsigned int))) == NULL ) {
++			countsSize = 0;
++			fprintf(stats[TEST_APEN], "ApEn:  Insufficient memory available.\n");
++			return;
++		}
++	}
++	if ( term == NULL ) {
++		if ( (term = (double *) malloc(TERMS*sizeof(double))) == NULL ) {
++			fprintf(stats[TEST_APEN], "ApEn:  Insufficient memory available.\n");
++			return;
++		}
++	}
++	if ( termN != n ) {
++		/* P*log(P/n) <= 0 for P <= n, so 1 marks a term not computed yet */
++		for ( i=0; i<TERMS; i++ )
++			term[i] = 1;
++		termN = n;
++	}
++	if ( m >= 0 ) {
++		cyclicWindowCounts(counts + (1L << m), m+1, n);
++		for ( v=0; v<(1L << m); v++ )
++			counts[v] = counts[(1L << m) + 2*v] + counts[(1L << m) + 2*v + 1];
++	}
+ 	for ( blockSize=m; blockSize<=m+1; blockSize++ ) {
+ 		if ( blockSize == 0 ) {
+ 			ApEn[0] = 0.00;
+@@ -33,34 +77,23 @@ ApproximateEntropy(int m, int n)
+ 		}
+ 		else {
+ 			numOfBlocks = (double)seqLength;
+-			powLen = (int)pow(2, blockSize+1)-1;
+-			if ( (P = (unsigned int*)calloc(powLen,sizeof(unsigned int)))== NULL ) {
+-				fprintf(stats[TEST_APEN], "ApEn:  Insufficient memory available.\n");
+-				return;
+-			}
+-			for ( i=1; i<powLen-1; i++ )
+-				P[i] = 0;
+-			for ( i=0; i<numOfBlocks; i++ ) { /* COMPUTE FREQUENCY */
+-				k = 1;
+-				for ( j=0; j<blockSize; j++ ) {
+-					k <<= 1;
+-					if ( (int)epsilon[(i+j) % seqLength] == 1 )
+-						k++;
+-				}
+-				P[k-1]++;
+-			}
+-			/* DISPLAY FREQUENCY */
++			P = blockSize == m ? counts : counts + (1L << m);
+ 			sum = 0.0;
+-			index = (int)pow(2, blockSize)-1;
+-			for ( i=0; i<(int)pow(2, blockSize); i++ ) {
+-				if ( P[index] > 0 )
+-					sum += P[index]*log(P[index]/numOfBlocks);
+-				index++;
++			for ( v=0; v<(blockSize > 0 ? 1L << blockSize : 0); v++ ) {
++				c = P[v];
++				if ( c > 0 ) {
++					if ( c >= TERMS )
++						sum += c*log(c/numOfBlocks);
++					else {
++						if ( term[c] > 0 )
++							term[c] = c*log(c/numOfBlocks);
++						sum += term[c];
++					}
++				}
+ 			}
+ 			sum /= numOfBlocks;
+ 			ApEn[r] = sum;
+ 			r++;
+-			free(P);
+ 		}
+ 	}
+ 	apen = ApEn[0] - ApEn[1];
+@@ -83,6 +116,6 @@ ApproximateEntropy(int m, int n)
+ 		fprintf(stats[TEST_APEN], "\t\t--------------------------------------------\n");
+ 	}
+ 	
+-	fprintf(stats[TEST_APEN], "%s\t\tp_value = %f\n\n", p_value < ALPHA ? "FAILURE" : "SUCCESS", p_value); fflush(stats[TEST_APEN]);
+-	fprintf(results[TEST_APEN], "%f\n", p_value); fflush(results[TEST_APEN]);
+-}
+\ No newline at end of file
++	fprintf(stats[TEST_APEN], "%s\t\tp_value = %f\n\n", p_value < ALPHA ? "FAILURE" : "SUCCESS", p_value);
++	fprintf(results[TEST_APEN], "%f\n", p_value);
++}
+diff --git a/sts/src/assess.c b/sts/src/assess.c
+index cf41d4f..b51ea81 100644
+--- a/sts/src/assess.c
++++ b/sts/src/assess.c
+@@ -52,8 +52,10 @@
+ 
+ void	partitionResultFile(int numOfFiles, int numOfSequences, int option, int testNameID);
+ void	postProcessResults(int option);
+-int		cmp(const double *a, const double *b);
+-int		computeMetrics(char *s, int test);
++int		computeMetrics(const float *values, int test);
++
++/* p-values of each test's data<k>.txt files, numOfBitStreams per file */
++static float	*partitioned[NUMOFTESTS+1];
+ 
+ int
+ main(int argc, char *argv[])
+@@ -112,97 +114,109 @@ main(int argc, char *argv[])
+ 	return 1;
+ }
+ 
++static void
++fileNotFound(const char *name)
++{
++	printf("%s", name);
++	printf(" -- file not found. Exiting program.\n");
++	exit(-1);
++}
++
++static char *
++readTextFile(const char *name)
++{
++	FILE	*fp;
++	char	*text = NULL, *grown;
++	size_t	size = 0, used = 0, got;
++
++	if ( (fp = fopen(name, "r")) == NULL )
++		return NULL;
++	do {
++		if ( size - used < 65536 ) {
++			size = 2*size + 65536;
++			if ( (grown = (char *)realloc(text, size + 1)) == NULL ) {
++				free(text);
++				fclose(fp);
++				return NULL;
++			}
++			text = grown;
++		}
++		got = fread(text + used, 1, size - used, fp);
++		used += got;
++	} while ( got > 0 );
++	fclose(fp);
++	text[used] = '\0';
++
++	return text;
++}
++
++/* One fscanf(fp, "%f", c) on the text at *pos; when nothing can be read c keeps its value */
++static void
++scanValue(char **pos, float *c)
++{
++	char	*end;
++	float	value = strtof(*pos, &end);
++
++	if ( end != *pos ) {
++		*c = value;
++		*pos = end;
++	}
++}
++
+ void
+ partitionResultFile(int numOfFiles, int numOfSequences, int option, int testNameID)
+ { 
+-	int		i, k, m, j, start, end, num, numread;
+-	float	c;
+-	FILE	**fp = (FILE **)calloc(numOfFiles+1, sizeof(FILE *));
+-	int		*results = (int *)calloc(numOfFiles, sizeof(int *));
+-	char	*s[MAXFILESPERMITTEDFORPARTITION];
+-	char	resultsDir[200];
+-	
+-	for ( i=0; i<MAXFILESPERMITTEDFORPARTITION; i++ )
+-		s[i] = (char*)calloc(200, sizeof(char));
++	int		i, num, len;
++	long	k, total = (long)numOfFiles * numOfSequences;
++	size_t	used;
++	float	c = 0, *read, *values;
++	char	resultsDir[200], s[200], *text, *pos, *buffer;
++	FILE	*fp;
+ 	
+ 	sprintf(resultsDir, "experiments/%s/%s/results.txt", generatorDir[option], testNames[testNameID]);
+-	
+-	if ( (fp[numOfFiles] = fopen(resultsDir, "r")) == NULL ) {
+-		printf("%s", resultsDir);
+-		printf(" -- file not found. Exiting program.\n");
++	if ( (text = readTextFile(resultsDir)) == NULL )
++		fileNotFound(resultsDir);
++	if ( ((read = (float *)malloc((total+1)*sizeof(float))) == NULL) ||
++		 ((values = (float *)malloc((total+1)*sizeof(float))) == NULL) ||
++		 ((buffer = (char *)malloc((size_t)numOfSequences*64 + 1)) == NULL) ) {
++		printf("Final Analysis Report aborted due to insufficient workspace\n");
+ 		exit(-1);
+ 	}
+ 	
+-	for ( i=0; i<numOfFiles; i++ ) {
+-		if ( i < 10 )
+-			sprintf(s[i], "experiments/%s/%s/data%1d.txt", generatorDir[option], testNames[testNameID], i+1);
+-		else if (i < 100)
+-			sprintf(s[i], "experiments/%s/%s/data%2d.txt", generatorDir[option], testNames[testNameID], i+1);
+-		else
+-			sprintf(s[i], "experiments/%s/%s/data%3d.txt", generatorDir[option], testNames[testNameID], i+1);
++	/* the values go out in turn to data1 .. data<numOfFiles>, one round per sequence */
++	pos = text;
++	for ( k=0; k<total; k++ ) {
++		scanValue(&pos, &c);
++		read[k] = c;
+ 	}
+-	numread = 0;
+-	m = numOfFiles/20;
+-	if ( (numOfFiles%20) != 0 )
+-		m++;
+ 	for ( i=0; i<numOfFiles; i++ ) {
+-		if ( (fp[i] = fopen(s[i], "w")) == NULL ) {
+-			printf("%s", s[i]);
+-			printf(" -- file not found. Exiting program.\n");
+-			exit(-1);
++		used = 0;
++		for ( num=0; num<numOfSequences; num++ ) {
++			len = sprintf(buffer + used, "%f\n", read[(long)num*numOfFiles + i]);
++			values[(long)i*numOfSequences + num] = strtof(buffer + used, NULL);
++			used += len;
+ 		}
+-		fclose(fp[i]);
++		sprintf(s, "experiments/%s/%s/data%d.txt", generatorDir[option], testNames[testNameID], i+1);
++		if ( (fp = fopen(s, "w")) == NULL )
++			fileNotFound(s);
++		fwrite(buffer, 1, used, fp);
++		fclose(fp);
+ 	}
+-	for ( num=0; num<numOfSequences; num++ ) {
+-		for ( k=0; k<m; k++ ) { 			/* FOR EACH BATCH */
+-			
+-			start = k*20;		/* BOUNDARY SEGMENTS */
+-			end   = k*20+19;
+-			if ( k == (m-1) )
+-				end = numOfFiles-1;
+-			
+-			for ( i=start; i<=end; i++ ) {		/* OPEN FILE */
+-				if ( (fp[i] = fopen(s[i], "a")) == NULL ) {
+-					printf("%s", s[i]);
+-					printf(" -- file not found. Exiting program.\n");
+-					exit(-1);
+-				}
+-			}
+-			
+-			for ( j=start; j<=end; j++ ) {		/* POPULATE FILE */
+-				fscanf(fp[numOfFiles], "%f", &c);
+-				fprintf(fp[j], "%f\n", c);
+-				numread++;
+-			}
+-
+-			for ( i=start; i<=end; i++ )		/* CLOSE FILE */
+-				fclose(fp[i]);
+-		}
+-	}
+-	fclose(fp[numOfFiles]);
+-	for ( i=0; i<MAXFILESPERMITTEDFORPARTITION; i++ )
+-		free(s[i]);
+-
+-	return;
+-}
+-
+-int
+-cmp(const double *a, const double *b)
+-{
+-	if ( *a < *b )
+-		return -1;
+-	if ( *a == *b )
+-		return 0;
+-	return 1;
++	free(text);
++	free(read);
++	free(buffer);
++	free(partitioned[testNameID]);
++	partitioned[testNameID] = values;
+ }
+ 
+ void
+ postProcessResults(int option)
+ {
+-	int		i, k, randomExcursionSampleSize, generalSampleSize;
++	int		i, j, k, randomExcursionSampleSize, generalSampleSize;
+ 	int		passRate, case1, case2, numOfFiles = 2;
+ 	double	p_hat;
+-	char	s[200];
++	char	s[200], *text, *pos;
++	float	c, *values;
+ 	
+ 	for ( i=1; i<=NUMOFTESTS; i++ ) {		// FOR EACH TEST
+ 		if ( testVector[i] ) {
+@@ -222,21 +236,31 @@ postProcessResults(int option)
+ 				else
+ 					numOfFiles = 2;
+ 				for ( k=0; k<numOfFiles; k++ ) {
+-					if ( k < 10 )
+-						sprintf(s, "experiments/%s/%s/data%1d.txt", generatorDir[option], testNames[i], k+1);
+-					else if ( k < 100 )
+-						sprintf(s, "experiments/%s/%s/data%2d.txt", generatorDir[option], testNames[i], k+1);
++					if ( partitioned[i] == NULL ) {
++						sprintf(s, "experiments/%s/%s/data%d.txt", generatorDir[option], testNames[i], k+1);
++						fileNotFound(s);
++					}
++					values = partitioned[i] + (long)k*tp.numOfBitStreams;
++					if ( (i == TEST_RND_EXCURSION) || (i == TEST_RND_EXCURSION_VAR) )
++						randomExcursionSampleSize = computeMetrics(values, i);
+ 					else
+-						sprintf(s, "experiments/%s/%s/data%3d.txt", generatorDir[option], testNames[i], k+1);
+-					if ( (i == TEST_RND_EXCURSION) || (i == TEST_RND_EXCURSION_VAR) ) 
+-						randomExcursionSampleSize = computeMetrics(s,i);
+-					else
+-						generalSampleSize = computeMetrics(s,i);
++						generalSampleSize = computeMetrics(values, i);
+ 				}
+ 			}
+ 			else {
+ 				sprintf(s, "experiments/%s/%s/results.txt", generatorDir[option], testNames[i]);
+-				generalSampleSize = computeMetrics(s,i);
++				if ( ((text = readTextFile(s)) == NULL) ||
++					 ((values = (float *)malloc((tp.numOfBitStreams+1)*sizeof(float))) == NULL) )
++					fileNotFound(s);
++				c = 0;
++				pos = text;
++				for ( j=0; j<tp.numOfBitStreams; j++ ) {
++					scanValue(&pos, &c);
++					values[j] = c;
++				}
++				generalSampleSize = computeMetrics(values, i);
++				free(values);
++				free(text);
+ 			}
+ 		}
+ 	}
+@@ -279,22 +303,16 @@ postProcessResults(int option)
+ 	fprintf(summary, "- - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -\n");
+ }
+ 
++/* values: the numOfBitStreams p-values of one results.txt or data<k>.txt file */
+ int
+-computeMetrics(char *s, int test)
++computeMetrics(const float *values, int test)
+ {
+ 	int		j, pos, count, passCount, sampleSize, expCount, proportion_threshold_min, proportion_threshold_max;
+ 	int		freqPerBin[10] = { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+-	double	*A, *T, chi2, proportion, uniformity, p_hat, tmp;
++	double	*A, chi2, uniformity, p_hat;
+ 	float	c;
+-	FILE	*fp;
+-	
+-	if ( (fp = fopen(s, "r")) == NULL ) {
+-		printf("%s",s);
+-		printf(" -- file not found. Exiting program.\n");
+-		exit(-1);
+-	}
+ 	
+-	if ( (A = (double *)calloc(tp.numOfBitStreams, sizeof(double))) == NULL ) {
++	if ( (A = (double *)calloc(tp.numOfBitStreams+1, sizeof(double))) == NULL ) {
+ 		printf("Final Analysis Report aborted due to insufficient workspace\n");
+ 		return 0;
+ 	}
+@@ -305,38 +323,21 @@ computeMetrics(char *s, int test)
+ 	sampleSize = tp.numOfBitStreams;
+ 	
+ 	if ( (test == TEST_RND_EXCURSION) || (test == TEST_RND_EXCURSION_VAR) ) { /* Special Case: Random Excursion Tests */
+-		if ( (T = (double *)calloc(tp.numOfBitStreams, sizeof(double))) == NULL ) {
+-			printf("Final Analysis Report aborted due to insufficient workspace\n");
+-			return 0;
+-		}
+ 		for ( j=0; j<sampleSize; j++ ) {
+-			fscanf(fp, "%f", &c);
++			c = values[j];
+ 			if ( c > 0.000000 )
+-				T[count++] = c;
+-		}
+-		
+-		if ( (A = (double *)calloc(count, sizeof(double))) == NULL ) {
+-			printf("Final Analysis Report aborted due to insufficient workspace\n");
+-			return 0;
++				A[count++] = c;
+ 		}
+ 		
+-		for ( j=0; j<count; j++ )
+-			A[j] = T[j];
+-		
+ 		sampleSize = count;
+ 		count = 0;
+ 		for ( j=0; j<sampleSize; j++ )
+ 			if ( A[j] < ALPHA )
+ 				count++;
+-		free(T);
+ 	}
+ 	else {
+-		if ( (A = (double *)calloc(sampleSize, sizeof(double))) == NULL ) {
+-			printf("Final Analysis Report aborted due to insufficient workspace\n");
+-			return 0;
+-		}
+ 		for ( j=0; j<sampleSize; j++ ) {
+-			fscanf(fp, "%f", &c);
++			c = values[j];
+ 			if ( c < ALPHA )
+ 				count++;
+ 			A[j] = c;
+@@ -351,9 +352,8 @@ computeMetrics(char *s, int test)
+ 	proportion_threshold_max = (p_hat + 3.0 * sqrt((p_hat*ALPHA)/sampleSize)) * sampleSize;
+ 	proportion_threshold_min = (p_hat - 3.0 * sqrt((p_hat*ALPHA)/sampleSize)) * sampleSize;
+ 	
+-	/* Compute Metric 2: Histogram */
++	/* Compute Metric 2: Histogram (the bin counts do not depend on the order) */
+ 	
+-	qsort((void *)A, sampleSize, sizeof(double), (void *)cmp);
+ 	for ( j=0; j<sampleSize; j++ ) {
+ 		pos = (int)floor(A[j]*10);
+ 		if ( pos == 10 )
+@@ -388,7 +388,6 @@ computeMetrics(char *s, int test)
+ 	else
+ 		fprintf(summary, "%4d/%-4d    %s\n", passCount, sampleSize, testNames[test]);
+ 	
+-	fclose(fp);
+ 	free(A);
+ 	
+ 	return sampleSize;
+diff --git a/sts/src/blockFrequency.c b/sts/src/blockFrequency.c
+index 65571bb..d62e99a 100644
+--- a/sts/src/blockFrequency.c
++++ b/sts/src/blockFrequency.c
+@@ -1,29 +1,67 @@
+ #include <stdio.h>
+ #include <math.h>
++#include <stdlib.h>
+ #include <string.h>
+ #include "../include/externs.h"
++#include "../include/utilities.h"
+ #include "../include/cephes.h"
+ 
+ /* * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * *
+                     B L O C K  F R E Q U E N C Y  T E S T
+  * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * */
+ 
++/* Ones before bit p of the stream, for a p that never decreases between calls */
++typedef struct {
++	long	words;		/* whole words counted so far */
++	long	ones;		/* ones in them */
++} RunningCount;
++
++static inline long
++onesBefore(RunningCount *c, long p)
++{
++	while ( c->words < (p >> 6) )
++		c->ones += popcount64(epsilonWords[c->words++]);
++	if ( p & 63 )
++		return c->ones + popcount64(epsilonWords[c->words] >> (64 - (p & 63)));
++	return c->ones;
++}
++
+ void
+ BlockFrequency(int M, int n)
+ {
+-	int		i, j, N, blockSum;
+-	double	p_value, sum, pi, v, chi_squared;
++	int				i, N, blockSum;
++	long			before = 0, after;
++	double			p_value, sum, pi, v, chi_squared, *square = NULL;
++	RunningCount	count = { 0, 0 };
+ 	
+ 	N = n/M; 		/* # OF SUBSTRING BLOCKS      */
+ 	sum = 0.0;
+ 	
+-	for ( i=0; i<N; i++ ) {
+-		blockSum = 0;
+-		for ( j=0; j<M; j++ )
+-			blockSum += epsilon[j+i*M];
+-		pi = (double)blockSum/(double)M;
+-		v = pi - 0.5;
+-		sum += v*v;
++	/* (blockSum/M - 0.5)^2 depends on blockSum only; tabulate it when there are many blocks */
++	if ( (N > 0) && (M <= N) )
++		square = (double *)malloc((M+1)*sizeof(double));
++	if ( square != NULL ) {
++		for ( i=0; i<=M; i++ ) {
++			pi = (double)i/(double)M;
++			v = pi - 0.5;
++			square[i] = v*v;
++		}
++		for ( i=0; i<N; i++ ) {
++			after = onesBefore(&count, (long)(i+1)*M);
++			sum += square[after - before];
++			before = after;
++		}
++		free(square);
++	}
++	else {
++		for ( i=0; i<N; i++ ) {
++			after = onesBefore(&count, (long)(i+1)*M);
++			blockSum = (int)(after - before);
++			before = after;
++			pi = (double)blockSum/(double)M;
++			v = pi - 0.5;
++			sum += v*v;
++		}
+ 	}
+ 	chi_squared = 4.0 * M * sum;
+ 	p_value = cephes_igamc(N/2.0, chi_squared/2.0);
+@@ -38,6 +76,6 @@ BlockFrequency(int M, int n)
+ 	fprintf(stats[TEST_BLOCK_FREQUENCY], "\t\t(d) Note: %d bits were discarded.\n", n % M);
+ 	fprintf(stats[TEST_BLOCK_FREQUENCY], "\t\t---------------------------------------------\n");
+ 
+-	fprintf(stats[TEST_BLOCK_FREQUENCY], "%s\t\tp_value = %f\n\n", p_value < ALPHA ? "FAILURE" : "SUCCESS", p_value); fflush(stats[TEST_BLOCK_FREQUENCY]);
+-	fprintf(results[TEST_BLOCK_FREQUENCY], "%f\n", p_value); fflush(results[TEST_BLOCK_FREQUENCY]);
++	fprintf(stats[TEST_BLOCK_FREQUENCY], "%s\t\tp_value = %f\n\n", p_value < ALPHA ? "FAILURE" : "SUCCESS", p_value);
++	fprintf(results[TEST_BLOCK_FREQUENCY], "%f\n", p_value);
+ }
+diff --git a/sts/src/cusum.c b/sts/src/cusum.c
+index 22b2c82..b512086 100644
+--- a/sts/src/cusum.c
++++ b/sts/src/cusum.c
+@@ -3,6 +3,7 @@
+ #include <math.h>
+ #include <string.h>
+ #include "../include/externs.h"
++#include "../include/utilities.h"
+ #include "../include/cephes.h"
+ 
+ /* * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * *
+@@ -12,21 +13,15 @@
+ void
+ CumulativeSums(int n)
+ {
+-	int		S, sup, inf, z, zrev, k;
+-	double	sum1, sum2, p_value;
++	int					S, sup, inf, z, zrev, k;
++	double				sum1, sum2, p_value;
++	const WalkSummary	*walk = walkSummary();
+ 
+-	S = 0;
+-	sup = 0;
+-	inf = 0;
+-	for ( k=0; k<n; k++ ) {
+-		epsilon[k] ? S++ : S--;
+-		if ( S > sup )
+-			sup++;
+-		if ( S < inf )
+-			inf--;
+-		z = (sup > -inf) ? sup : -inf;
+-		zrev = (sup-S > S-inf) ? sup-S : S-inf;
+-	}
++	S = walk->S;
++	sup = walk->sup;
++	inf = walk->inf;
++	z = (sup > -inf) ? sup : -inf;
++	zrev = (sup-S > S-inf) ? sup-S : S-inf;
+ 	
+ 	// forward
+ 	sum1 = 0.0;
+@@ -78,6 +73,6 @@ CumulativeSums(int n)
+ 	if ( isNegative(p_value) || isGreaterThanOne(p_value) )
+ 		fprintf(stats[TEST_CUSUM], "\t\tWARNING:  P_VALUE IS OUT OF RANGE\n");
+ 
+-	fprintf(stats[TEST_CUSUM], "%s\t\tp_value = %f\n\n", p_value < ALPHA ? "FAILURE" : "SUCCESS", p_value); fflush(stats[TEST_CUSUM]);
+-	fprintf(results[TEST_CUSUM], "%f\n", p_value); fflush(results[TEST_CUSUM]);
+-}
+\ No newline at end of file
++	fprintf(stats[TEST_CUSUM], "%s\t\tp_value = %f\n\n", p_value < ALPHA ? "FAILURE" : "SUCCESS", p_value);
++	fprintf(results[TEST_CUSUM], "%f\n", p_value);
++}
+diff --git a/sts/src/dfft.c b/sts/src/dfft.c
+index 562bf61..d34f1ad 100644
+--- a/sts/src/dfft.c
++++ b/sts/src/dfft.c
+@@ -5,25 +5,18 @@ Looks like the user-level routines are:
+ Real FFT
+ 
+ void __ogg_fdrffti(int n, double *wsave, int *ifac)
+-void __ogg_fdrfftf(int n, double *r, double *wsave, int *ifac)
+-void __ogg_fdrfftb(int n, double *r, double *wsave, int *ifac)
++double *__ogg_fdrfftfbits(int n, const uint64_t *bits, double *r, double *wsave, int *ifac)
+ 
+ __ogg_fdrffti == initialization
+-__ogg_fdrfftf == forward transform
+-__ogg_fdrfftb == backward transform
++__ogg_fdrfftfbits == forward transform of the +1/-1 values of packed bits
+ 
+ Parameters are
+ n == length of sequence
+-r == sequence to be transformed (input)
+-== transformed sequence (output)
++bits == sequence to be transformed (input)
++r == work array of length n (allocated by caller)
+ wsave == work array of length 2n (allocated by caller)
++returned == r or wsave, whichever holds the transformed sequence (output)
+ ifac == work array of length 15 (allocated by caller)
+-
+-Cosine quarter-wave FFT
+-
+-void __ogg_fdcosqi(int n, double *wsave, int *ifac)
+-void __ogg_fdcosqf(int n, double *x, double *wsave, int *ifac)
+-void __ogg_fdcosqb(int n, double *x, double *wsave, int *ifac)
+ */
+ 
+ /********************************************************************
+@@ -55,6 +48,7 @@ arbitrary length vectors that need not be powers of two in
+ length. */
+ 
+ #include <math.h>
++#include <stdint.h>
+ #define STIN static
+ 
+ static void drfti1(int n, double *wa, int *ifac)
+@@ -68,6 +62,8 @@ static void drfti1(int n, double *wa, int *ifac)
+ 	int				ido, ipm, nfm1;
+ 	int				nl=n;
+ 	int				nf=0;
++	int				e, e0, ido0;
++	long			f0, i0;
+ 	
+ L101:
+ 	j++;
+@@ -109,6 +105,13 @@ static void drfti1(int n, double *wa, int *ifac)
+ 	if ( nfm1 == 0 )
+ 		return;
+ 	
++	/*
++	 * With ld = 2^e o, o odd, (double)ld*argh is exactly 2^e times (double)o*argh, so
++	 * fi*argld rounds the same product as f0*argld0 for ld0 = 2^e0 o and f0 = fi 2^(e-e0).
++	 * When ld0 is a row of the first factor (l1 = 1, ld0 < ifac[2]) and f0 is in its range,
++	 * the entry is copied from that row once the row is filled.
++	 */
++	ido0 = n/ifac[2];
+ 	for ( k1=0; k1<nfm1; k1++ ) {
+ 		ip = ifac[k1+2];
+ 		ld = 0;
+@@ -120,12 +123,25 @@ static void drfti1(int n, double *wa, int *ifac)
+ 			ld += l1;
+ 			i = is;
+ 			argld = (double)ld*argh;
++			for ( e=0; ((ld >> e) & 1) == 0; e++ )
++				;
++			for ( e0=e; e0>=0; e0-- )
++				if ( ((ld >> e << e0) < ifac[2]) && ((k1 > 0) || ((ld >> e << e0) < ld)) )
++					break;
+ 			fi = 0.0;
+ 			for ( ii=2; ii<ido; ii+=2 ) {
+ 				fi += 1.0;
+-				arg = fi*argld;
+-				wa[i++] = cos(arg);
+-				wa[i++] = sin(arg);
++				f0 = (long)(ii/2) << (e - e0);
++				if ( (e0 >= 0) && (f0 <= (ido0-1)/2) ) {
++					i0 = ((long)(ld >> e << e0) - 1)*ido0 + 2*(f0-1);
++					wa[i++] = wa[i0];
++					wa[i++] = wa[i0+1];
++				}
++				else {
++					arg = fi*argld;
++					wa[i++] = cos(arg);
++					wa[i++] = sin(arg);
++				}
+ 			}
+ 			is += ido;
+ 		}
+@@ -140,25 +156,6 @@ void __ogg_fdrffti(int n, double *wsave, int *ifac)
+ 	drfti1(n, wsave+n, ifac);
+ }
+ 
+-#ifdef LBBBBBBBBBBBBB
+-
+-void __ogg_fdcosqi(int n, double *wsave, int *ifac)
+-{
+-	static double	pih = 1.57079632679489661923132169163975;
+-	static int		k;
+-	static double	fk, dt;
+-	
+-	dt = pih/n;
+-	fk = 0.0;
+-	for ( k=0; k<n; k++ ) {
+-		fk += 1.0;
+-		wsave[k] = cos(fk*dt);
+-	}
+-	
+-	__ogg_fdrffti(n, wsave+n,ifac);
+-}
+-
+-#endif
+ 
+ STIN void dradf2(int ido, int l1, double *cc, double *ch, double *wa1)
+ {
+@@ -632,831 +629,503 @@ STIN void dradfg(int ido, int ip, int l1, int idl1, double *cc, double *c1,
+ 	}
+ }
+ 
+-STIN void drftf1(int n, double *c, double *ch, double *wa, int *ifac)
++/*
++ * dradfg's arithmetic for ip = 5 in one sweep: every element gets the products and sums
++ * dradfg computes for it, in the same order, with the same rotation factors (rot), reading
++ * cc(ido, l1, 5) and writing ch(ido, 5, l1). ido must be odd.
++ */
++STIN void dradf5(int ido, int l1, double *cc, double *ch, double *wa, double *rot)
+ {
+-	int		i, k1, l1, l2;
+-	int		na, kh, nf;
+-	int		ip, iw, ido, idl1, ix2, ix3;
+-	
+-	nf = ifac[1];
+-	na = 1;
+-	l2 = n;
+-	iw = n;
+-	
+-	for ( k1=0; k1<nf; k1++ ) {
+-		kh = nf-k1;
+-		ip = ifac[kh+1];
+-		l1 = l2/ip;
+-		ido = n/l2;
+-		idl1 = ido*l1;
+-		iw -= (ip-1)*ido;
+-		na = 1-na;
+-		
+-		if ( ip!=4 )
+-			goto L102;
+-		
+-		ix2 = iw+ido;
+-		ix3 = ix2+ido;
+-		if ( na != 0 )
+-			dradf4(ido, l1, ch, c, wa+iw-1, wa+ix2-1, wa+ix3-1);
+-		else
+-			dradf4(ido, l1, c, ch, wa+iw-1, wa+ix2-1, wa+ix3-1);
+-		goto L110;
+-		
+-L102:
+-		if ( ip != 2 )
+-			goto L104;
+-		if ( na != 0 )
+-			goto L103;
+-		
+-		dradf2(ido, l1, c, ch, wa+iw-1);
+-		goto L110;
+-		
+-L103:
+-		dradf2(ido, l1, ch, c, wa+iw-1);
+-		goto L110;
+-		
+-L104:
+-		if ( ido == 1 )
+-			na = 1-na;
+-		if ( na != 0 )
+-			goto L109;
+-		
+-		dradfg(ido, ip, l1, idl1, c, c, c, ch, ch, wa+iw-1);
+-		na = 1;
+-		goto L110;
+-		
+-L109:
+-		dradfg(ido, ip, l1, idl1, ch, ch, ch, c, c, wa+iw-1);
+-		na = 0;
+-		
+-L110:
+-		l2=l1;
+-	}
+-	
+-	if ( na == 1 )
+-		return;
+-	
+-	for ( i=0; i<n; i++ )
+-		c[i] = ch[i];
+-}
++	int		i, ic, k, t0;
++	double	*x0, *x1, *x2, *x3, *x4, *y, *wa1, *wa2, *wa3, *wa4;
++	double	ar11, ai11, ar21, ai21, ar12, ai12, ar22, ai22;
++	double	tr1, ti1, tr2, ti2, tr3, ti3, tr4, ti4;
++	double	ar1, ar2, ar3, ar4, ai1, ai2, ai3, ai4;
++	double	br0, br1, br2, br3, br4, bi0, bi1, bi2, bi3, bi4;
+ 
+-void __ogg_fdrfftf(int n, double *r, double *wsave, int *ifac)
+-{
+-	if ( n==1 )
+-		return;
+-	drftf1(n, r, wsave, wsave+n, ifac);
+-}
++	ar11 = rot[0];
++	ai11 = rot[1];
++	ar21 = rot[2];
++	ai21 = rot[3];
++	ar12 = rot[4];
++	ai12 = rot[5];
++	ar22 = rot[6];
++	ai22 = rot[7];
++	wa1 = wa;
++	wa2 = wa1+ido;
++	wa3 = wa2+ido;
++	wa4 = wa3+ido;
++	t0 = l1*ido;
+ 
+-#ifdef LBBBBBBBBBBBBBBBB
++	for ( k=0; k<l1; k++ ) {
++		x0 = cc+k*ido;
++		x1 = x0+t0;
++		x2 = x1+t0;
++		x3 = x2+t0;
++		x4 = x3+t0;
++		y = ch+5*k*ido;
+ 
+-STIN void dcsqf1(int n, double *x, double *w, double *xh, int *ifac)
+-{
+-	int		modn, i, k, kc;
+-	int		np2, ns2;
+-	double	xim1;
+-	
+-	ns2 = (n+1)>>1;
+-	np2 = n;
+-	
+-	kc = np2;
+-	for ( k=1; k<ns2; k++ ) {
+-		kc--;
+-		xh[k] = x[k]+x[kc];
+-		xh[kc] = x[k]-x[kc];
+-	}
+-	
+-	modn = n%2;
+-	if ( modn == 0 )
+-		xh[ns2] = x[ns2]+x[ns2];
+-	
+-	for ( k=1; k<ns2; k++ ) {
+-		kc = np2-k;
+-		x[k] = w[k-1]*xh[kc]+w[kc-1]*xh[k];
+-		x[kc] = w[k-1]*xh[k]-w[kc-1]*xh[kc];
+-	}
+-	
+-	if ( modn == 0 )
+-		x[ns2] = w[ns2-1]*xh[ns2];
+-	
+-	__ogg_fdrfftf(n, x, xh, ifac);
+-	
+-	for ( i=2; i<n; i+=2 ) {
+-		xim1 = x[i-1]-x[i];
+-		x[i] = x[i-1]+x[i];
+-		x[i-1] = xim1;
++		ar1 = x1[0]+x4[0];
++		ar4 = x4[0]-x1[0];
++		ar2 = x2[0]+x3[0];
++		ar3 = x3[0]-x2[0];
++		br1 = x0[0]+ar11*ar1;
++		br1 += ar21*ar2;
++		br4 = ai11*ar4;
++		br4 += ai21*ar3;
++		br2 = x0[0]+ar12*ar1;
++		br2 += ar22*ar2;
++		br3 = ai12*ar4;
++		br3 += ai22*ar3;
++		br0 = x0[0]+ar1;
++		br0 += ar2;
++		y[0] = br0;
++		y[2*ido-1] = br1;
++		y[2*ido] = br4;
++		y[4*ido-1] = br2;
++		y[4*ido] = br3;
++
++		for ( i=2; i<ido; i+=2 ) {
++			ic = ido-i;
++			tr1 = wa1[i-2]*x1[i-1]+wa1[i-1]*x1[i];
++			ti1 = wa1[i-2]*x1[i]-wa1[i-1]*x1[i-1];
++			tr2 = wa2[i-2]*x2[i-1]+wa2[i-1]*x2[i];
++			ti2 = wa2[i-2]*x2[i]-wa2[i-1]*x2[i-1];
++			tr3 = wa3[i-2]*x3[i-1]+wa3[i-1]*x3[i];
++			ti3 = wa3[i-2]*x3[i]-wa3[i-1]*x3[i-1];
++			tr4 = wa4[i-2]*x4[i-1]+wa4[i-1]*x4[i];
++			ti4 = wa4[i-2]*x4[i]-wa4[i-1]*x4[i-1];
++
++			ar1 = tr1+tr4;
++			ar4 = ti1-ti4;
++			ai1 = ti1+ti4;
++			ai4 = tr4-tr1;
++			ar2 = tr2+tr3;
++			ar3 = ti2-ti3;
++			ai2 = ti2+ti3;
++			ai3 = tr3-tr2;
++
++			br1 = x0[i-1]+ar11*ar1;
++			br1 += ar21*ar2;
++			br4 = ai11*ar4;
++			br4 += ai21*ar3;
++			br2 = x0[i-1]+ar12*ar1;
++			br2 += ar22*ar2;
++			br3 = ai12*ar4;
++			br3 += ai22*ar3;
++			br0 = x0[i-1]+ar1;
++			br0 += ar2;
++			bi1 = x0[i]+ar11*ai1;
++			bi1 += ar21*ai2;
++			bi4 = ai11*ai4;
++			bi4 += ai21*ai3;
++			bi2 = x0[i]+ar12*ai1;
++			bi2 += ar22*ai2;
++			bi3 = ai12*ai4;
++			bi3 += ai22*ai3;
++			bi0 = x0[i]+ai1;
++			bi0 += ai2;
++
++			y[i-1] = br0;
++			y[i] = bi0;
++			y[i-1+2*ido] = br1+br4;
++			y[ic-1+ido] = br1-br4;
++			y[i+2*ido] = bi1+bi4;
++			y[ic+ido] = bi4-bi1;
++			y[i-1+4*ido] = br2+br3;
++			y[ic-1+3*ido] = br2-br3;
++			y[i+4*ido] = bi2+bi3;
++			y[ic+3*ido] = bi3-bi2;
++		}
+ 	}
+ }
+ 
+-void __ogg_fdcosqf(int n, double *x, double *wsave, int *ifac)
++/* The rotation factors dradfg derives for ip = 5, by its own recurrence */
++STIN void radix5Rotations(double *rot)
+ {
+-    static double	sqrt2=1.4142135623730950488016887242097;
+-    double			tsqx;
+-	
+-	switch(n) {
+-		case 0:
+-		case 1:
+-			return;
+-		case 2:
+-			tsqx = sqrt2*x[1];
+-			x[1] = x[0]-tsqx;
+-			x[0] += tsqx;
+-			return;
+-		default:
+-			dcsqf1(n, x, wsave, wsave+n, ifac);
+-			return;
++	static double	tpi = 6.28318530717958647692528676655900577;
++	double			arg, dcp, dsp, ar1, ai1, ar1h, ar2, ai2, ar2h, dc2, ds2;
++	int				l;
++
++	arg = tpi/(double)5;
++	dcp = cos(arg);
++	dsp = sin(arg);
++	ar1 = 1.0;
++	ai1 = 0.0;
++	for ( l=1; l<3; l++ ) {
++		ar1h = dcp*ar1-dsp*ai1;
++		ai1 = dcp*ai1+dsp*ar1;
++		ar1 = ar1h;
++		dc2 = ar1;
++		ds2 = ai1;
++		ar2 = ar1;
++		ai2 = ai1;
++		ar2h = dc2*ar2-ds2*ai2;
++		ai2 = dc2*ai2+ds2*ar2;
++		ar2 = ar2h;
++		rot[4*l-4] = ar1;
++		rot[4*l-3] = ai1;
++		rot[4*l-2] = ar2;
++		rot[4*l-1] = ai2;
+ 	}
+ }
+ 
+-STIN void dradb2(int ido, int l1, double *cc, double *ch, double *wa1)
++/*
++ * Two groups of a pass at once. When l1 is even, the data seen as pairs of doubles is the
++ * same pass with l1/2 groups: lane 0 holds groups 0, 2, 4, ... and lane 1 groups 1, 3, 5, ...
++ * Every lane does the scalar pass's operations in the scalar pass's order.
++ */
++typedef double pair __attribute__ ((vector_size (16), may_alias, aligned (8)));
++
++/* dradf4 on pairs, ido odd or even */
++STIN void dradf4p(int ido, int l1, pair *cc, pair *ch, double *wa1, double *wa2, double *wa3)
+ {
+-	int		i, k, t0, t1, t2, t3, t4, t5, t6;
+-	double	ti2, tr2;
+-	
++	static double	hsqt2 = .70710678118654752440084436210485;
++	int				i, ic, k, t0;
++	pair			*x0, *x1, *x2, *x3, *y;
++	pair			ci2, ci3, ci4, cr2, cr3, cr4, ti1, ti2, ti3, ti4, tr1, tr2, tr3, tr4;
++
+ 	t0 = l1*ido;
+-	
+-	t1 = 0;
+-	t2 = 0;
+-	t3 = (ido<<1)-1;
+ 	for ( k=0; k<l1; k++ ) {
+-		ch[t1] = cc[t2]+cc[t3+t2];
+-		ch[t1+t0] = cc[t2]-cc[t3+t2];
+-		t2 = (t1 += ido)<<1;
+-	}
+-	
+-	if ( ido < 2 )
+-		return;
+-	if ( ido == 2 )
+-		goto L105;
+-	
+-	t1 = 0;
+-	t2 = 0;
+-	for ( k=0; k<l1; k++ ) {
+-		t3 = t1;
+-		t5 = (t4 = t2)+(ido<<1);
+-		t6 = t0+t1;
++		x0 = cc+k*ido;
++		x1 = x0+t0;
++		x2 = x1+t0;
++		x3 = x2+t0;
++		y = ch+4*k*ido;
++
++		tr1 = x1[0]+x3[0];
++		tr2 = x0[0]+x2[0];
++		y[0] = tr1+tr2;
++		y[4*ido-1] = tr2-tr1;
++		y[2*ido-1] = x0[0]-x2[0];
++		y[2*ido] = x3[0]-x1[0];
++
+ 		for ( i=2; i<ido; i+=2 ) {
+-			t3 += 2;
+-			t4 += 2;
+-			t5 -= 2;
+-			t6 += 2;
+-			ch[t3-1] = cc[t4-1]+cc[t5-1];
+-			tr2 = cc[t4-1]-cc[t5-1];
+-			ch[t3] = cc[t4]-cc[t5];
+-			ti2 = cc[t4]+cc[t5];
+-			ch[t6-1] = wa1[i-2]*tr2-wa1[i-1]*ti2;
+-			ch[t6] = wa1[i-2]*ti2+wa1[i-1]*tr2;
++			ic = ido-i;
++			cr2 = wa1[i-2]*x1[i-1]+wa1[i-1]*x1[i];
++			ci2 = wa1[i-2]*x1[i]-wa1[i-1]*x1[i-1];
++			cr3 = wa2[i-2]*x2[i-1]+wa2[i-1]*x2[i];
++			ci3 = wa2[i-2]*x2[i]-wa2[i-1]*x2[i-1];
++			cr4 = wa3[i-2]*x3[i-1]+wa3[i-1]*x3[i];
++			ci4 = wa3[i-2]*x3[i]-wa3[i-1]*x3[i-1];
++
++			tr1 = cr2+cr4;
++			tr4 = cr4-cr2;
++			ti1 = ci2+ci4;
++			ti4 = ci2-ci4;
++			ti2 = x0[i]+ci3;
++			ti3 = x0[i]-ci3;
++			tr2 = x0[i-1]+cr3;
++			tr3 = x0[i-1]-cr3;
++
++			y[i-1] = tr1+tr2;
++			y[i] = ti1+ti2;
++			y[ic-1+ido] = tr3-ti4;
++			y[ic+ido] = tr4-ti3;
++			y[i-1+2*ido] = ti4+tr3;
++			y[i+2*ido] = tr4+ti3;
++			y[ic-1+3*ido] = tr2-tr1;
++			y[ic+3*ido] = ti1-ti2;
++		}
++
++		if ( ido%2 == 0 ) {
++			ti1 = -hsqt2*(x1[ido-1]+x3[ido-1]);
++			tr1 = hsqt2*(x1[ido-1]-x3[ido-1]);
++			y[ido-1] = tr1+x0[ido-1];
++			y[3*ido-1] = x0[ido-1]-tr1;
++			y[ido] = ti1-x2[ido-1];
++			y[3*ido] = ti1+x2[ido-1];
+ 		}
+-		t2 = (t1 += ido)<<1;
+-	}
+-	
+-	if ( ido%2 == 1 )
+-		return;
+-	
+-L105:
+-	t1 = ido-1;
+-	t2 = ido-1;
+-	for ( k=0; k<l1; k++ ) {
+-		ch[t1] = cc[t2]+cc[t2];
+-		ch[t1+t0] = -(cc[t2+1]+cc[t2+1]);
+-		t1 += ido;
+-		t2 += ido<<1;
+ 	}
+ }
+ 
+-STIN void dradb3(int ido, int l1, double *cc, double *ch, double *wa1, double *wa2)
++/* dradf5 on pairs; ido must be odd, as it is in the paired passes, where only 5s follow a 5
++   in ifac */
++STIN void dradf5p(int ido, int l1, pair *cc, pair *ch, double *wa, double *rot)
+ {
+-	static double	taur = -.5;
+-	static double	taui = .86602540378443864676372317075293618;
+-	int				i, k, t0, t1, t2, t3, t4, t5, t6, t7, t8, t9, t10;
+-	double			ci2, ci3, di2, di3, cr2, cr3, dr2, dr3, ti2, tr2;
+-	
++	int		i, ic, k, t0;
++	pair	*x0, *x1, *x2, *x3, *x4, *y;
++	double	*wa1, *wa2, *wa3, *wa4;
++	double	ar11, ai11, ar21, ai21, ar12, ai12, ar22, ai22;
++	pair	tr1, ti1, tr2, ti2, tr3, ti3, tr4, ti4;
++	pair	ar1, ar2, ar3, ar4, ai1, ai2, ai3, ai4;
++	pair	br0, br1, br2, br3, br4, bi0, bi1, bi2, bi3, bi4;
++
++	ar11 = rot[0];
++	ai11 = rot[1];
++	ar21 = rot[2];
++	ai21 = rot[3];
++	ar12 = rot[4];
++	ai12 = rot[5];
++	ar22 = rot[6];
++	ai22 = rot[7];
++	wa1 = wa;
++	wa2 = wa1+ido;
++	wa3 = wa2+ido;
++	wa4 = wa3+ido;
+ 	t0 = l1*ido;
+-	t1 = 0;
+-	t2 = t0<<1;
+-	t3 = ido<<1;
+-	t4 = ido+(ido<<1);
+-	t5 = 0;
+-	for ( k=0; k<l1; k++ ) {
+-		tr2 = cc[t3-1]+cc[t3-1];
+-		cr2 = cc[t5]+(taur*tr2);
+-		ch[t1] = cc[t5]+tr2;
+-		ci3 = taui*(cc[t3]+cc[t3]);
+-		ch[t1+t0] = cr2-ci3;
+-		ch[t1+t2] = cr2+ci3;
+-		t1 += ido;
+-		t3 += t4;
+-		t5 += t4;
+-	}
+-	
+-	if ( ido == 1 )
+-		return;
+-	
+-	t1 = 0;
+-	t3 = ido<<1;
++
+ 	for ( k=0; k<l1; k++ ) {
+-		t7 = t1+(t1<<1);
+-		t6 = (t5 = t7+t3);
+-		t8 = t1;
+-		t10 = (t9 = t1+t0)+t0;
+-		
++		x0 = cc+k*ido;
++		x1 = x0+t0;
++		x2 = x1+t0;
++		x3 = x2+t0;
++		x4 = x3+t0;
++		y = ch+5*k*ido;
++
++		ar1 = x1[0]+x4[0];
++		ar4 = x4[0]-x1[0];
++		ar2 = x2[0]+x3[0];
++		ar3 = x3[0]-x2[0];
++		br1 = x0[0]+ar11*ar1;
++		br1 += ar21*ar2;
++		br4 = ai11*ar4;
++		br4 += ai21*ar3;
++		br2 = x0[0]+ar12*ar1;
++		br2 += ar22*ar2;
++		br3 = ai12*ar4;
++		br3 += ai22*ar3;
++		br0 = x0[0]+ar1;
++		br0 += ar2;
++		y[0] = br0;
++		y[2*ido-1] = br1;
++		y[2*ido] = br4;
++		y[4*ido-1] = br2;
++		y[4*ido] = br3;
++
+ 		for ( i=2; i<ido; i+=2 ) {
+-			t5 += 2;
+-			t6 -= 2;
+-			t7 += 2;
+-			t8 += 2;
+-			t9 += 2;
+-			t10 += 2;
+-			tr2 = cc[t5-1]+cc[t6-1];
+-			cr2 = cc[t7-1]+(taur*tr2);
+-			ch[t8-1] = cc[t7-1]+tr2;
+-			ti2 = cc[t5]-cc[t6];
+-			ci2 = cc[t7]+(taur*ti2);
+-			ch[t8] = cc[t7]+ti2;
+-			cr3 = taui*(cc[t5-1]-cc[t6-1]);
+-			ci3 = taui*(cc[t5]+cc[t6]);
+-			dr2 = cr2-ci3;
+-			dr3 = cr2+ci3;
+-			di2 = ci2+cr3;
+-			di3 = ci2-cr3;
+-			ch[t9-1] = wa1[i-2]*dr2-wa1[i-1]*di2;
+-			ch[t9] = wa1[i-2]*di2+wa1[i-1]*dr2;
+-			ch[t10-1] = wa2[i-2]*dr3-wa2[i-1]*di3;
+-			ch[t10] = wa2[i-2]*di3+wa2[i-1]*dr3;
++			ic = ido-i;
++			tr1 = wa1[i-2]*x1[i-1]+wa1[i-1]*x1[i];
++			ti1 = wa1[i-2]*x1[i]-wa1[i-1]*x1[i-1];
++			tr2 = wa2[i-2]*x2[i-1]+wa2[i-1]*x2[i];
++			ti2 = wa2[i-2]*x2[i]-wa2[i-1]*x2[i-1];
++			tr3 = wa3[i-2]*x3[i-1]+wa3[i-1]*x3[i];
++			ti3 = wa3[i-2]*x3[i]-wa3[i-1]*x3[i-1];
++			tr4 = wa4[i-2]*x4[i-1]+wa4[i-1]*x4[i];
++			ti4 = wa4[i-2]*x4[i]-wa4[i-1]*x4[i-1];
++
++			ar1 = tr1+tr4;
++			ar4 = ti1-ti4;
++			ai1 = ti1+ti4;
++			ai4 = tr4-tr1;
++			ar2 = tr2+tr3;
++			ar3 = ti2-ti3;
++			ai2 = ti2+ti3;
++			ai3 = tr3-tr2;
++
++			br1 = x0[i-1]+ar11*ar1;
++			br1 += ar21*ar2;
++			br4 = ai11*ar4;
++			br4 += ai21*ar3;
++			br2 = x0[i-1]+ar12*ar1;
++			br2 += ar22*ar2;
++			br3 = ai12*ar4;
++			br3 += ai22*ar3;
++			br0 = x0[i-1]+ar1;
++			br0 += ar2;
++			bi1 = x0[i]+ar11*ai1;
++			bi1 += ar21*ai2;
++			bi4 = ai11*ai4;
++			bi4 += ai21*ai3;
++			bi2 = x0[i]+ar12*ai1;
++			bi2 += ar22*ai2;
++			bi3 = ai12*ai4;
++			bi3 += ai22*ai3;
++			bi0 = x0[i]+ai1;
++			bi0 += ai2;
++
++			y[i-1] = br0;
++			y[i] = bi0;
++			y[i-1+2*ido] = br1+br4;
++			y[ic-1+ido] = br1-br4;
++			y[i+2*ido] = bi1+bi4;
++			y[ic+ido] = bi4-bi1;
++			y[i-1+4*ido] = br2+br3;
++			y[ic-1+3*ido] = br2-br3;
++			y[i+4*ido] = bi2+bi3;
++			y[ic+3*ido] = bi3-bi2;
+ 		}
+-		t1+=ido;
+ 	}
+ }
+ 
+-STIN void dradb4(int ido, int l1, double *cc, double *ch, double *wa1,
+-				 double *wa2, double *wa3)
++/* dradf4 with l1 = 1 on data left in pairs by the passes before: row j, element i at
++   cc[2*(ido*(j/2)+i) + j%2] */
++STIN void dradf4last(int ido, double *cc, double *ch, double *wa1, double *wa2, double *wa3)
+ {
+-	static double	sqrt2=1.4142135623730950488016887242097;
+-	int				i, k, t0, t1, t2, t3, t4, t5, t6, t7, t8;
+-	double			ci2, ci3, ci4, cr2, cr3, cr4;
+-	double			ti1, ti2, ti3, ti4, tr1, tr2, tr3, tr4;
++	static double	hsqt2 = .70710678118654752440084436210485;
++	int				i, ic;
++	double			*x0, *x1, *x2, *x3;
++	double			ci2, ci3, ci4, cr2, cr3, cr4, ti1, ti2, ti3, ti4, tr1, tr2, tr3, tr4;
+ 
+-	t0 = l1*ido;
+-	t1 = 0;
+-	t2 = ido<<2;
+-	t3 = 0;
+-	t6 = ido<<1;
+-	for ( k=0; k<l1; k++ ) {
+-		t4 = t3+t6;
+-		t5 = t1;
+-		tr3 = cc[t4-1]+cc[t4-1];
+-		tr4 = cc[t4]+cc[t4]; 
+-		tr1 = cc[t3]-cc[(t4+=t6)-1];
+-		tr2 = cc[t3]+cc[t4-1];
+-		ch[t5] = tr2+tr3;
+-		ch[t5+=t0] = tr1-tr4;
+-		ch[t5+=t0] = tr2-tr3;
+-		ch[t5+=t0] = tr1+tr4;
+-		t1 += ido;
+-		t3 += t2;
+-	}
+-	
+-	if ( ido < 2 )
+-		return;
+-	if ( ido == 2 )
+-		goto L105;
+-	
+-	t1 = 0;
+-	for ( k=0; k<l1; k++ ) {
+-		t5 = (t4 = (t3 = (t2 = t1<<2)+t6))+t6;
+-		t7 = t1;
+-		for ( i=2; i<ido; i+=2 ) {
+-			t2 += 2;
+-			t3 += 2;
+-			t4 -= 2;
+-			t5 -= 2;
+-			t7 += 2;
+-			ti1 = cc[t2]+cc[t5];
+-			ti2 = cc[t2]-cc[t5];
+-			ti3 = cc[t3]-cc[t4];
+-			tr4 = cc[t3]+cc[t4];
+-			tr1 = cc[t2-1]-cc[t5-1];
+-			tr2 = cc[t2-1]+cc[t5-1];
+-			ti4 = cc[t3-1]-cc[t4-1];
+-			tr3 = cc[t3-1]+cc[t4-1];
+-			ch[t7-1] = tr2+tr3;
+-			cr3 = tr2-tr3;
+-			ch[t7] = ti2+ti3;
+-			ci3 = ti2-ti3;
+-			cr2 = tr1-tr4;
+-			cr4 = tr1+tr4;
+-			ci2 = ti1+ti4;
+-			ci4 = ti1-ti4;
+-			
+-			ch[(t8 = t7+t0)-1] = wa1[i-2]*cr2-wa1[i-1]*ci2;
+-			ch[t8] = wa1[i-2]*ci2+wa1[i-1]*cr2;
+-			ch[(t8 += t0)-1] = wa2[i-2]*cr3-wa2[i-1]*ci3;
+-			ch[t8] = wa2[i-2]*ci3+wa2[i-1]*cr3;
+-			ch[(t8 += t0)-1] = wa3[i-2]*cr4-wa3[i-1]*ci4;
+-			ch[t8] = wa3[i-2]*ci4+wa3[i-1]*cr4;
+-		}
+-		t1 += ido;
++	x0 = cc;
++	x1 = cc+1;
++	x2 = cc+2*ido;
++	x3 = cc+2*ido+1;
++
++	tr1 = x1[0]+x3[0];
++	tr2 = x0[0]+x2[0];
++	ch[0] = tr1+tr2;
++	ch[4*ido-1] = tr2-tr1;
++	ch[2*ido-1] = x0[0]-x2[0];
++	ch[2*ido] = x3[0]-x1[0];
++
++	for ( i=2; i<ido; i+=2 ) {
++		ic = ido-i;
++		cr2 = wa1[i-2]*x1[2*i-2]+wa1[i-1]*x1[2*i];
++		ci2 = wa1[i-2]*x1[2*i]-wa1[i-1]*x1[2*i-2];
++		cr3 = wa2[i-2]*x2[2*i-2]+wa2[i-1]*x2[2*i];
++		ci3 = wa2[i-2]*x2[2*i]-wa2[i-1]*x2[2*i-2];
++		cr4 = wa3[i-2]*x3[2*i-2]+wa3[i-1]*x3[2*i];
++		ci4 = wa3[i-2]*x3[2*i]-wa3[i-1]*x3[2*i-2];
++
++		tr1 = cr2+cr4;
++		tr4 = cr4-cr2;
++		ti1 = ci2+ci4;
++		ti4 = ci2-ci4;
++		ti2 = x0[2*i]+ci3;
++		ti3 = x0[2*i]-ci3;
++		tr2 = x0[2*i-2]+cr3;
++		tr3 = x0[2*i-2]-cr3;
++
++		ch[i-1] = tr1+tr2;
++		ch[i] = ti1+ti2;
++		ch[ic-1+ido] = tr3-ti4;
++		ch[ic+ido] = tr4-ti3;
++		ch[i-1+2*ido] = ti4+tr3;
++		ch[i+2*ido] = tr4+ti3;
++		ch[ic-1+3*ido] = tr2-tr1;
++		ch[ic+3*ido] = ti1-ti2;
+ 	}
+-	
+-	if ( ido%2 == 1)
+-		return;
+-	
+-L105:
+-		
+-	t1 = ido;
+-	t2 = ido<<2;
+-	t3 = ido-1;
+-	t4 = ido+(ido<<1);
+-	for ( k=0; k<l1; k++ ) {
+-		t5 = t3;
+-		ti1 = cc[t1]+cc[t4];
+-		ti2 = cc[t4]-cc[t1];
+-		tr1 = cc[t1-1]-cc[t4-1];
+-		tr2 = cc[t1-1]+cc[t4-1];
+-		ch[t5] = tr2+tr2;
+-		ch[t5+=t0] = sqrt2*(tr1-ti1);
+-		ch[t5+=t0] = ti2+ti2;
+-		ch[t5+=t0] = -sqrt2*(tr1+ti1);
+-		
+-		t3 += ido;
+-		t1 += t2;
+-		t4 += t2;
++
++	if ( ido%2 == 0 ) {
++		ti1 = -hsqt2*(x1[2*ido-2]+x3[2*ido-2]);
++		tr1 = hsqt2*(x1[2*ido-2]-x3[2*ido-2]);
++		ch[ido-1] = tr1+x0[2*ido-2];
++		ch[3*ido-1] = x0[2*ido-2]-tr1;
++		ch[ido] = ti1-x2[2*ido-2];
++		ch[3*ido] = ti1+x2[2*ido-2];
+ 	}
+ }
+ 
+-STIN void dradbg(int ido, int ip, int l1, int idl1, double *cc, double *c1,
+-				 double *c2, double *ch, double *ch2, double *wa)
++/* All passes but the last on pairs: needs l1 even in each of them (n even, factors 4 and 5
++   only) and a last factor of 4 */
++STIN int pairedPasses(int *ifac)
+ {
+-	static double	tpi=6.28318530717958647692528676655900577;
+-	int				idij, ipph, i, j, k, l, ik, is;
+-	int				t0, t1, t2, t3, t4, t5, t6, t7, t8, t9, t10, t11, t12;
+-	double			dc2, ai1, ai2, ar1,ar2, ds2;
+-	int				nbd;
+-	double			dcp, arg, dsp, ar1h, ar2h;
+-	int				ipp2;
+-	
+-	t10 = ip*ido;
+-	t0 = l1*ido;
+-	arg = tpi/(double)ip;
+-	dcp = cos(arg);
+-	dsp = sin(arg);
+-	nbd = (ido-1)>>1;
+-	ipp2 = ip;
+-	ipph = (ip+1)>>1;
+-	if ( ido < l1 )
+-		goto L103;
+-	
+-	t1 = 0;
+-	t2 = 0;
+-	for ( k=0; k<l1; k++ ) {
+-		t3 = t1;
+-		t4 = t2;
+-		for ( i=0; i<ido; i++ ) {
+-			ch[t3] = cc[t4];
+-			t3++;
+-			t4++;
+-		}
+-		t1 += ido;
+-		t2 += t10;
+-	}
+-	goto L106;
+-	
+-L103:
+-	t1 = 0;
+-	for ( i=0; i<ido; i++ ) {
+-		t2 = t1;
+-		t3 = t1;
+-		for ( k=0; k<l1; k++ ) {
+-			ch[t2] = cc[t3];
+-			t2 += ido;
+-			t3 += t10;
+-		}
+-		t1++;
+-	}
+-	
+-L106:
+-	t1 = 0;
+-	t2 = ipp2*t0;
+-	t7 = (t5 = ido<<1);
+-	for ( j=1; j<ipph; j++ ) {
+-		t1 += t0;
+-		t2 -= t0;
+-		t3 = t1;
+-		t4 = t2;
+-		t6 = t5;
+-		for ( k=0; k<l1; k++ ) {
+-			ch[t3] = cc[t6-1]+cc[t6-1];
+-			ch[t4] = cc[t6]+cc[t6];
+-			t3 += ido;
+-			t4 += ido;
+-			t6 += t10;
+-		}
+-		t5 += t7;
+-	}
+-	
+-	if (ido == 1)
+-		goto L116;
+-	if ( nbd < l1 )
+-		goto L112;
+-	
+-	t1 = 0;
+-	t2 = ipp2*t0;
+-	t7 = 0;
+-	for ( j=1; j<ipph; j++ ) {
+-		t1 += t0;
+-		t2 -= t0;
+-		t3 = t1;
+-		t4 = t2;
+-		
+-		t7 += (ido<<1);
+-		t8 = t7;
+-		for ( k=0; k<l1; k++ ) {
+-			t5 = t3;
+-			t6 = t4;
+-			t9 = t8;
+-			t11 = t8;
+-			for ( i=2; i<ido; i+=2 ) {
+-				t5 += 2;
+-				t6 += 2;
+-				t9 += 2;
+-				t11 -= 2;
+-				ch[t5-1] = cc[t9-1]+cc[t11-1];
+-				ch[t6-1] = cc[t9-1]-cc[t11-1];
+-				ch[t5] = cc[t9]-cc[t11];
+-				ch[t6] = cc[t9]+cc[t11];
+-			}
+-			t3 += ido;
+-			t4 += ido;
+-			t8 += t10;
+-		}
+-	}
+-	goto L116;
+-	
+-L112:
+-	t1 = 0;
+-	t2 = ipp2*t0;
+-	t7 = 0;
+-	for ( j=1; j<ipph; j++ ) {
+-		t1 += t0;
+-		t2 -= t0;
+-		t3 = t1;
+-		t4 = t2;
+-		t7 += (ido<<1);
+-		t8 = t7;
+-		t9 = t7;
+-		for ( i=2; i<ido; i+=2 ) {
+-			t3 += 2;
+-			t4 += 2;
+-			t8 += 2;
+-			t9 -= 2;
+-			t5 = t3;
+-			t6 = t4;
+-			t11 = t8;
+-			t12 = t9;
+-			for ( k=0; k<l1; k++ ) {
+-				ch[t5-1] = cc[t11-1]+cc[t12-1];
+-				ch[t6-1] = cc[t11-1]-cc[t12-1];
+-				ch[t5] = cc[t11]-cc[t12];
+-				ch[t6] = cc[t11]+cc[t12];
+-				t5 += ido;
+-				t6 += ido;
+-				t11 += t10;
+-				t12 += t10;
+-			}
+-		}
+-	}
+-	
+-L116:
+-	ar1 = 1.0;
+-	ai1 = 0.0;
+-	t1 = 0;
+-	t9 = (t2 = ipp2*idl1);
+-	t3 = (ip-1)*idl1;
+-	for ( l=1; l<ipph; l++ ) {
+-		t1 += idl1;
+-		t2 -= idl1;
+-		
+-		ar1h = dcp*ar1-dsp*ai1;
+-		ai1 = dcp*ai1+dsp*ar1;
+-		ar1 = ar1h;
+-		t4 = t1;
+-		t5 = t2;
+-		t6 = 0;
+-		t7 = idl1;
+-		t8 = t3;
+-		for ( ik=0; ik<idl1; ik++ ) {
+-			c2[t4++] = ch2[t6++]+ar1*ch2[t7++];
+-			c2[t5++] = ai1*ch2[t8++];
+-		}
+-		dc2 = ar1;
+-		ds2 = ai1;
+-		ar2 = ar1;
+-		ai2 = ai1;
+-		
+-		t6 = idl1;
+-		t7 = t9-idl1;
+-		for ( j=2; j<ipph; j++ ) {
+-			t6 += idl1;
+-			t7 -= idl1;
+-			ar2h = dc2*ar2-ds2*ai2;
+-			ai2 = dc2*ai2+ds2*ar2;
+-			ar2 = ar2h;
+-			t4 = t1;
+-			t5 = t2;
+-			t11 = t6;
+-			t12 = t7;
+-			for ( ik=0; ik<idl1; ik++ ) {
+-				c2[t4++] += ar2*ch2[t11++];
+-				c2[t5++] += ai2*ch2[t12++];
+-			}
+-		}
+-	}
+-	
+-	t1 = 0;
+-	for ( j=1; j<ipph; j++ ) {
+-		t1 += idl1;
+-		t2 = t1;
+-		for ( ik=0; ik<idl1; ik++ )
+-			ch2[ik] += ch2[t2++];
+-	}
+-	
+-	t1 = 0;
+-	t2 = ipp2*t0;
+-	for ( j=1; j<ipph; j++ ) {
+-		t1 += t0;
+-		t2 -= t0;
+-		t3 = t1;
+-		t4 = t2;
+-		for ( k=0; k<l1; k++ ) {
+-			ch[t3] = c1[t3]-c1[t4];
+-			ch[t4] = c1[t3]+c1[t4];
+-			t3 += ido;
+-			t4 += ido;
+-		}
+-	}
+-	
+-	if ( ido == 1 )
+-		goto L132;
+-	if ( nbd < l1 )
+-		goto L128;
+-	
+-	t1 = 0;
+-	t2 = ipp2*t0;
+-	for ( j=1; j<ipph; j++ ) {
+-		t1 += t0;
+-		t2 -= t0;
+-		t3 = t1;
+-		t4 = t2;
+-		for ( k=0; k<l1; k++ ) {
+-			t5 = t3;
+-			t6 = t4;
+-			for ( i=2; i<ido; i+=2 ) {
+-				t5 += 2;
+-				t6 += 2;
+-				ch[t5-1] = c1[t5-1]-c1[t6];
+-				ch[t6-1] = c1[t5-1]+c1[t6];
+-				ch[t5] = c1[t5]+c1[t6-1];
+-				ch[t6] = c1[t5]-c1[t6-1];
+-			}
+-			t3 += ido;
+-			t4 += ido;
++	int		k1, nf = ifac[1];
++
++	if ( (nf < 2) || (ifac[2] != 4) )
++		return 0;
++	for ( k1=1; k1<nf; k1++ )
++		if ( (ifac[k1+2] != 4) && (ifac[k1+2] != 5) )
++			return 0;
++	return 1;
++}
++
++/* The first of the paired passes (ido = 1), its +1/-1 inputs read from the bits: the pair in
++   row j of group q holds bits 2q+l1*j and 2q+1+l1*j */
++STIN void firstPassBits(int ip, int l1, const uint64_t *bits, pair *ch, double *rot)
++{
++	static const pair	pm[4] = { { -1.0, -1.0 }, { -1.0, 1.0 }, { 1.0, -1.0 }, { 1.0, 1.0 } };
++	long	q, p;
++	int		j;
++	pair	x[5], *y, ar1, ar2, ar3, ar4, br0, br1, br2, br3, br4, tr1, tr2;
++
++	for ( q=0; q<l1/2; q++ ) {
++		for ( j=0; j<ip; j++ ) {
++			p = 2*q+(long)l1*j;
++			x[j] = pm[(bits[p >> 6] >> (62 - (p & 63))) & 3];
+ 		}
+-	}
+-	goto L132;
+-	
+-L128:
+-	t1 = 0;
+-	t2 = ipp2*t0;
+-	for ( j=1; j<ipph; j++ ) {
+-		t1 += t0;
+-		t2 -= t0;
+-		t3 = t1;
+-		t4 = t2;
+-		for ( i=2; i<ido; i+=2 ) {
+-			t3 += 2;
+-			t4 += 2;
+-			t5 = t3;
+-			t6 = t4;
+-			for ( k=0; k<l1; k++ ) {
+-				ch[t5-1] = c1[t5-1]-c1[t6];
+-				ch[t6-1] = c1[t5-1]+c1[t6];
+-				ch[t5] = c1[t5]+c1[t6-1];
+-				ch[t6] = c1[t5]-c1[t6-1];
+-				t5 += ido;
+-				t6 += ido;
+-			}
++		y = ch+ip*q;
++		if ( ip == 4 ) {
++			tr1 = x[1]+x[3];
++			tr2 = x[0]+x[2];
++			y[0] = tr1+tr2;
++			y[3] = tr2-tr1;
++			y[1] = x[0]-x[2];
++			y[2] = x[3]-x[1];
+ 		}
+-	}
+-	
+-L132:
+-	if ( ido == 1 )
+-		return;
+-	
+-	for ( ik=0; ik<idl1; ik++ )
+-		c2[ik] = ch2[ik];
+-	
+-	t1 = 0;
+-	for ( j=1; j<ip; j++ ) {
+-		t2 = (t1 += t0);
+-		for ( k=0; k<l1; k++ ) {
+-			c1[t2] = ch[t2];
+-			t2 += ido;
+-		}
+-	}
+-	
+-	if ( nbd > l1 )
+-		goto L139;
+-	
+-	is = -ido-1;
+-	t1 =0;
+-	for ( j=1; j<ip; j++ ) {
+-		is += ido;
+-		t1 += t0;
+-		idij = is;
+-		t2 = t1;
+-		for ( i=2; i<ido; i+=2 ) {
+-			t2 += 2;
+-			idij += 2;
+-			t3 = t2;
+-			for ( k=0; k<l1; k++ ) {
+-				c1[t3-1] = wa[idij-1]*ch[t3-1]-wa[idij]*ch[t3];
+-				c1[t3] = wa[idij-1]*ch[t3]+wa[idij]*ch[t3-1];
+-				t3 += ido;
+-			}
+-		}
+-	}
+-	return;
+-	
+-L139:
+-	is = -ido-1;
+-	t1 = 0;
+-	for ( j=1; j<ip; j++ ) {
+-		is += ido;
+-		t1 += t0;
+-		t2 = t1;
+-		for ( k=0; k<l1; k++ ) {
+-			idij = is;
+-			t3 = t2;
+-			for ( i=2; i<ido; i+=2 ) {
+-				idij += 2;
+-				t3 += 2;
+-				c1[t3-1] = wa[idij-1]*ch[t3-1]-wa[idij]*ch[t3];
+-				c1[t3] = wa[idij-1]*ch[t3]+wa[idij]*ch[t3-1];
+-			}
+-			t2 += ido;
++		else {
++			ar1 = x[1]+x[4];
++			ar4 = x[4]-x[1];
++			ar2 = x[2]+x[3];
++			ar3 = x[3]-x[2];
++			br1 = x[0]+rot[0]*ar1;
++			br1 += rot[2]*ar2;
++			br4 = rot[1]*ar4;
++			br4 += rot[3]*ar3;
++			br2 = x[0]+rot[4]*ar1;
++			br2 += rot[6]*ar2;
++			br3 = rot[5]*ar4;
++			br3 += rot[7]*ar3;
++			br0 = x[0]+ar1;
++			br0 += ar2;
++			y[0] = br0;
++			y[1] = br1;
++			y[2] = br4;
++			y[3] = br2;
++			y[4] = br3;
+ 		}
+ 	}
+ }
+ 
+-STIN void drftb1(int n, double *c, double *ch, double *wa, int *ifac)
++/*
++ * The forward transform of the n values 2*bit-1 of the packed bits (bit i is bit 63-i%64 of
++ * word i/64), with the arithmetic of __ogg_fdrfftf. c and wsave are the work arrays of
++ * __ogg_fdrfftf; the result is left in c or in wsave[0..n-1], and that one is returned.
++ * in holds the data before each pass; a pass writes out, except dradfg with ido > 1, which
++ * works in place with out as scratch.
++ */
++double *__ogg_fdrfftfbits(int n, const uint64_t *bits, double *c, double *wsave, int *ifac)
+ {
+ 	int		i, k1, l1, l2;
+-	int		na;
+-	int		nf, ip, iw, ix2, ix3, ido, idl1;
++	int		nf, ip, iw, ido, idl1, paired;
++	double	rot[8], *wa, *in, *out, *t;
+ 	
+ 	nf = ifac[1];
+-	na = 0;
+-	l1 = 1;
+-	iw = 1;
++	l2 = n;
++	iw = n;
++	in = c;
++	out = wsave;
++	wa = wsave+n;
++	paired = (n > 1) && pairedPasses(ifac);
++	if ( !paired )
++		for ( i=0; i<n; i++ )
++			c[i] = 2*(int)((bits[i >> 6] >> (63 - (i & 63))) & 1) - 1;
++	if ( n == 1 )
++		return c;
++	radix5Rotations(rot);
+ 	
+ 	for ( k1=0; k1<nf; k1++ ) {
+-		ip = ifac[k1 + 2];
+-		l2 = ip*l1;
++		ip = ifac[nf-k1+1];
++		l1 = l2/ip;
+ 		ido = n/l2;
+ 		idl1 = ido*l1;
+-		if ( ip != 4 )
+-			goto L103;
+-		ix2 = iw+ido;
+-		ix3 = ix2+ido;
+-		
+-		if ( na != 0 )
+-			dradb4(ido, l1, ch, c, wa+iw-1, wa+ix2-1, wa+ix3-1);
+-		else
+-			dradb4(ido, l1, c, ch, wa+iw-1, wa+ix2-1, wa+ix3-1);
+-		na = 1-na;
+-		goto L115;
+-		
+-L103:
+-		if ( ip != 2 )
+-			goto L106;
+-		
+-		if ( na != 0 )
+-			dradb2(ido, l1, ch, c, wa+iw-1);
+-		else
+-			dradb2(ido, l1, c, ch, wa+iw-1);
+-		na = 1-na;
+-		goto L115;
+-		
+-L106:
+-		if ( ip != 3 )
+-			goto L109;
+-		
+-		ix2 = iw+ido;
+-		if ( na != 0 )
+-			dradb3(ido, l1, ch, c, wa+iw-1, wa+ix2-1);
+-		else
+-			dradb3(ido, l1, c, ch, wa+iw-1, wa+ix2-1);
+-		na = 1-na;
+-		goto L115;
+-		
+-L109:
+-		/*    The radix five case can be translated later..... */
+-		/*    if(ip!=5)goto L112;
+-		
+-		ix2=iw+ido;
+-		ix3=ix2+ido;
+-		ix4=ix3+ido;
+-		if ( na != 0 )
+-			dradb5(ido,l1,ch,c,wa+iw-1,wa+ix2-1,wa+ix3-1,wa+ix4-1);
+-		else
+-			dradb5(ido,l1,c,ch,wa+iw-1,wa+ix2-1,wa+ix3-1,wa+ix4-1);
+-		na=1-na;
+-		goto L115;
+-		
+-L112:*/
+-		if ( na != 0 )
+-			dradbg(ido, ip, l1, idl1, ch, ch, ch, c, c, wa+iw-1);
+-		else
+-			dradbg(ido, ip, l1, idl1, c, c, c, ch, ch, wa+iw-1);
+-		if ( ido == 1 )
+-			na = 1-na;
++		iw -= (ip-1)*ido;
++		l2 = l1;
+ 		
+-L115:
+-		l1 = l2;
+-		iw += (ip-1)*ido;
+-	}
+-	
+-	if ( na == 0 )
+-		return;
+-	
+-	for ( i=0; i<n; i++ )
+-		c[i] = ch[i];
+-}
+-
+-void __ogg_fdrfftb(int n, double *r, double *wsave, int *ifac)
+-{
+-	if ( n == 1 )
+-		return;
+-	drftb1(n, r, wsave, wsave+n, ifac);
+-}
+-
+-STIN void dcsqb1(int n, double *x, double *w, double *xh, int *ifac)
+-{
+-	int		modn, i, k, kc;
+-	int		np2, ns2;
+-	double	xim1;
+-	
+-	ns2 = (n+1)>>1;
+-	np2 = n;
+-	
+-	for ( i=2; i<n; i+=2 ) {
+-		xim1 = x[i-1]+x[i];
+-		x[i] -= x[i-1];
+-		x[i-1] = xim1;
+-	}
+-	
+-	x[0] += x[0];
+-	modn = n%2;
+-	if ( modn == 0 )
+-		x[n-1] += x[n-1];
+-	
+-	__ogg_fdrfftb(n, x, xh, ifac);
+-	
+-	kc = np2;
+-	for ( k=1; k<ns2; k++ ) {
+-		kc--;
+-		xh[k] = w[k-1]*x[kc]+w[kc-1]*x[k];
+-		xh[kc] = w[k-1]*x[k]-w[kc-1]*x[kc];
+-	}
+-	
+-	if ( modn == 0 )
+-		x[ns2] = w[ns2-1]*(x[ns2]+x[ns2]);
+-	
+-	kc = np2;
+-	for ( k=1; k<ns2; k++ ) {
+-		kc--;
+-		x[k] = xh[k]+xh[kc];
+-		x[kc] = xh[k]-xh[kc];
+-	}
+-	x[0] += x[0];
+-}
+-
+-void __ogg_fdcosqb(int n, double *x, double *wsave, int *ifac)
+-{
+-	static double	tsqrt2 = 2.8284271247461900976033774484194;
+-	double			x1;
+-	
+-	if ( n < 2 ) {
+-		x[0] *= 4;
+-		return;
+-	}
+-	if ( n == 2 ) {
+-		x1 = (x[0]+x[1])*4;
+-		x[1] = tsqrt2*(x[0]-x[1]);
+-		x[0] = x1;
+-		return;
++		if ( paired && (k1 == 0) )
++			firstPassBits(ip, l1, bits, (pair *)out, rot);
++		else if ( paired && (k1 < nf-1) && (ip == 4) )
++			dradf4p(ido, l1/2, (pair *)in, (pair *)out, wa+iw-1, wa+iw+ido-1, wa+iw+2*ido-1);
++		else if ( paired && (k1 < nf-1) )
++			dradf5p(ido, l1/2, (pair *)in, (pair *)out, wa+iw-1, rot);
++		else if ( paired )
++			dradf4last(ido, in, out, wa+iw-1, wa+iw+ido-1, wa+iw+2*ido-1);
++		else if ( ip == 4 )
++			dradf4(ido, l1, in, out, wa+iw-1, wa+iw+ido-1, wa+iw+2*ido-1);
++		else if ( ip == 2 )
++			dradf2(ido, l1, in, out, wa+iw-1);
++		else if ( (ip == 5) && (ido%2 == 1) )
++			dradf5(ido, l1, in, out, wa+iw-1, rot);
++		else if ( ido == 1 )
++			dradfg(ido, ip, l1, idl1, out, out, out, in, in, wa+iw-1);
++		else {
++			dradfg(ido, ip, l1, idl1, in, in, in, out, out, wa+iw-1);
++			continue;
++		}
++		t = in;
++		in = out;
++		out = t;
+ 	}
+-	
+-	dcsqb1(n, x, wsave, wsave+n, ifac);
++	return in;
+ }
+-#endif
+\ No newline at end of file
+diff --git a/sts/src/discreteFourierTransform.c b/sts/src/discreteFourierTransform.c
+index 61b52c2..a70bc27 100644
+--- a/sts/src/discreteFourierTransform.c
++++ b/sts/src/discreteFourierTransform.c
+@@ -9,41 +9,55 @@
+ /* * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * *
+          D I S C R E T E  F O U R I E R  T R A N S F O R M  T E S T 
+  * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * */
+-void  __ogg_fdrffti(int n, double *wsave, int *ifac);
+-void  __ogg_fdrfftf(int n, double *X, double *wsave, int *ifac);
++void	__ogg_fdrffti(int n, double *wsave, int *ifac);
++double	*__ogg_fdrfftfbits(int n, const uint64_t *bits, double *r, double *wsave, int *ifac);
+ 
++/*
++ * The work arrays and the factors and twiddles of the transform depend only on n, so they
++ * are set up once. sqrt is correctly rounded and never decreasing, so sqrt(s) < bound holds
++ * exactly when s is below the least s0 with sqrt(s0) >= bound; the count compares the
++ * squared magnitudes with s0.
++ */
+ void
+ DiscreteFourierTransform(int n)
+ {
+-	double	p_value, upperBound, percentile, N_l, N_o, d, *m = NULL, *X = NULL, *wsave = NULL;
+-	int		i, count, ifac[15];
++	static double	*X = NULL, *wsave = NULL, limit;
++	static int		ifac[15], prepared = 0;
++	double	p_value, upperBound, percentile, N_l, N_o, d, s, *Y;
++	int		i, count;
+ 
+-	if ( ((X = (double*) calloc(n,sizeof(double))) == NULL) ||
+-		 ((wsave = (double *)calloc(2*n,sizeof(double))) == NULL) ||
+-		 ((m = (double*)calloc(n/2+1, sizeof(double))) == NULL) ) {
++	upperBound = sqrt(2.995732274*n);
++	if ( n != prepared ) {
++		free(X);
++		free(wsave);
++		X = (double*) malloc(n*sizeof(double));
++		wsave = (double *)calloc(2*(size_t)n, sizeof(double));
++		if ( (X == NULL) || (wsave == NULL) ) {
++			free(X);
++			free(wsave);
++			X = wsave = NULL;
++			prepared = 0;
+ 			fprintf(stats[7],"\t\tUnable to allocate working arrays for the DFT.\n");
+-			if( X != NULL )
+-				free(X);
+-			if( wsave != NULL )
+-				free(wsave);
+-			if( m != NULL )
+-				free(m);
+ 			return;
++		}
++		__ogg_fdrffti(n, wsave, ifac);		/* INITIALIZE WORK ARRAYS */
++		s = upperBound*upperBound;
++		while ( sqrt(s) < upperBound )
++			s = nextafter(s, HUGE_VAL);
++		while ( sqrt(nextafter(s, 0)) >= upperBound )
++			s = nextafter(s, 0);
++		limit = s;
++		prepared = n;
+ 	}
+-	for ( i=0; i<n; i++ )
+-		X[i] = 2*(int)epsilon[i] - 1;
+-	
+-	__ogg_fdrffti(n, wsave, ifac);		/* INITIALIZE WORK ARRAYS */
+-	__ogg_fdrfftf(n, X, wsave, ifac);	/* APPLY FORWARD FFT */
+ 	
+-	m[0] = sqrt(X[0]*X[0]);	    /* COMPUTE MAGNITUDE */
++	Y = __ogg_fdrfftfbits(n, epsilonWords, X, wsave, ifac);	/* APPLY FORWARD FFT */
+ 	
+-	for ( i=0; i<n/2; i++ )
+-		m[i+1] = sqrt(pow(X[2*i+1],2)+pow(X[2*i+2],2)); 
++	/* m[0] = |Y[0]|, m[i] = sqrt(Y[2i-1]^2 + Y[2i]^2); count the m[i] < upperBound, i < n/2 */
+ 	count = 0;				       /* CONFIDENCE INTERVAL */
+-	upperBound = sqrt(2.995732274*n);
+-	for ( i=0; i<n/2; i++ )
+-		if ( m[i] < upperBound )
++	if ( (n/2 > 0) && (Y[0]*Y[0] < limit) )
++		count++;
++	for ( i=1; i<n/2; i++ )
++		if ( Y[2*i-1]*Y[2*i-1] + Y[2*i]*Y[2*i] < limit )
+ 			count++;
+ 	percentile = (double)count/(n/2)*100;
+ 	N_l = (double) count;       /* number of peaks less than h = sqrt(3*n) */
+@@ -63,8 +77,4 @@ DiscreteFourierTransform(int n)
+ 
+ 	fprintf(stats[TEST_FFT], "%s\t\tp_value = %f\n\n", p_value < ALPHA ? "FAILURE" : "SUCCESS", p_value);
+ 	fprintf(results[TEST_FFT], "%f\n", p_value);
+-
+-	free(X);
+-	free(wsave);
+-	free(m);
+ }
+diff --git a/sts/src/frequency.c b/sts/src/frequency.c
+index 0f6ada9..dd3be6e 100644
+--- a/sts/src/frequency.c
++++ b/sts/src/frequency.c
+@@ -2,6 +2,7 @@
+ #include <math.h>
+ #include <string.h>
+ #include "../include/externs.h"
++#include "../include/utilities.h"
+ 
+ /* * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * *
+                           F R E Q U E N C Y  T E S T
+@@ -10,12 +11,10 @@
+ void
+ Frequency(int n)
+ {
+-	int		i;
+ 	double	f, s_obs, p_value, sum, sqrt2 = 1.41421356237309504880;
+ 	
+-	sum = 0.0;
+-	for ( i=0; i<n; i++ )
+-		sum += 2*(int)epsilon[i]-1;
++	/* the +1/-1 sum is an integer, exact in a double */
++	sum = (double)(2*(long)sequenceOnes() - n);
+ 	s_obs = fabs(sum)/sqrt(n);
+ 	f = s_obs/sqrt2;
+ 	p_value = erfc(f);
+@@ -28,6 +27,6 @@ Frequency(int n)
+ 	fprintf(stats[TEST_FREQUENCY], "\t\t(b) S_n/n               = %f\n", sum/n);
+ 	fprintf(stats[TEST_FREQUENCY], "\t\t---------------------------------------------\n");
+ 
+-	fprintf(stats[TEST_FREQUENCY], "%s\t\tp_value = %f\n\n", p_value < ALPHA ? "FAILURE" : "SUCCESS", p_value); fflush(stats[TEST_FREQUENCY]);
+-	fprintf(results[TEST_FREQUENCY], "%f\n", p_value); fflush(results[TEST_FREQUENCY]);
++	fprintf(stats[TEST_FREQUENCY], "%s\t\tp_value = %f\n\n", p_value < ALPHA ? "FAILURE" : "SUCCESS", p_value);
++	fprintf(results[TEST_FREQUENCY], "%f\n", p_value);
+ }
+diff --git a/sts/src/linearComplexity.c b/sts/src/linearComplexity.c
+index b35ccce..2055245 100644
+--- a/sts/src/linearComplexity.c
++++ b/sts/src/linearComplexity.c
+@@ -3,33 +3,138 @@
+ #include <stdlib.h>
+ #include <string.h>
+ #include "../include/externs.h"
++#include "../include/utilities.h"
+ #include "../include/cephes.h"  
+ 
++/*
++ * Berlekamp-Massey runs on 64 blocks at once. Word i of an array holds coefficient (or bit) i
++ * of all 64 blocks, block g+r in bit 63-r. Each step updates every block with the same word
++ * operations; per block it is the original algorithm:
++ *   d = s[N] + sum_{i=1..L} C[i] s[N-i];  if d: C += x^(N-m) B, and if L <= N/2 then
++ *   L = N+1-L, m = N, B = old C.
++ * Two facts make that possible. deg C <= L at every step, so summing over all i gives the
++ * same d. And with D = x^(N-m) B kept instead of B, every block shifts D by one each step:
++ * D' = x (switch ? old C : D). The arrays never go past M+1 coefficients, so the original
++ * code's arrays of M entries lose nothing that a later step reads.
++ */
++
++/* Element (r, c) of a 64 x 64 bit matrix is bit 63-c of a[r]; it moves to bit 63-r of a[c] */
++static void
++transpose64(uint64_t *a)
++{
++	int			j, k;
++	uint64_t	m = 0x00000000FFFFFFFFULL, t;
++
++	for ( j=32; j!=0; j>>=1, m^=m<<j ) {
++		for ( k=0; k<64; k=(k+j+1)&~j ) {
++			t = (a[k] ^ (a[k+j] >> j)) & m;
++			a[k] ^= t;
++			a[k+j] ^= t << j;
++		}
++	}
++}
++
++/* Linear complexity of blocks first .. first+count-1 (count <= 64) of M bits each */
++static void
++groupComplexity(int M, long first, int count, int *L, uint64_t *R, uint64_t *restrict C, uint64_t *B)
++{
++	uint64_t			a[64], plane[34], d, dn, sw, c, b, cn, carry, old;
++	uint64_t *restrict	D;
++	const uint64_t		*Rn;
++	long				t0, t;
++	long long			delta;
++	int					r, i, k, N_, hi, np;
++
++	np = 2;
++	while ( ((1LL << (np-1)) - 1) < M )
++		np++;
++	/* R[M-1-t] = bit t of every block, so the window s[N-i], i = 0, 1, ... runs forward.
++	   Unused lanes repeat the first block. */
++	for ( t0=0; t0<M; t0+=64 ) {
++		for ( r=0; r<64; r++ )
++			a[r] = bitWindow(epsilonWords, (first + (r < count ? r : 0))*M + t0);
++		transpose64(a);
++		for ( t=t0; (t<t0+64) && (t<M); t++ )
++			R[M-1-t] = a[t-t0];
++	}
++	memset(C, 0, (M+2)*sizeof(uint64_t));
++	memset(B, 0, (M+4)*sizeof(uint64_t));
++	memset(plane, 0, sizeof(plane));
++	C[0] = ~0ULL;
++	D = B + M + 2;
++	D[1] = ~0ULL;
++	hi = 1;
++	d = R[M-1];
++	for ( N_=0; N_<M; N_++ ) {
++		/* plane[] holds N - 2L per block in two's complement; the top plane is its sign */
++		sw = d & ~plane[np-1];
++		Rn = R + (M - 2 - N_);
++		dn = 0;
++		for ( i=0; i<=hi; i++ ) {
++			c = C[i];
++			b = D[i];
++			cn = c ^ (d & b);
++			C[i] = cn;
++			D[i] = b ^ ((c ^ b) & sw);
++			dn ^= cn & Rn[i];
++		}
++		D--;
++		carry = ~0ULL;
++		for ( k=0; k<np; k++ ) {
++			old = plane[k];
++			plane[k] = ((old ^ carry) & ~sw) | (~old & sw);
++			carry &= old;
++		}
++		hi++;
++		while ( (hi > 0) && (C[hi] == 0) && (D[hi] == 0) )
++			hi--;
++		d = dn;
++	}
++	for ( r=0; r<count; r++ ) {
++		delta = 0;
++		for ( k=0; k<np; k++ )
++			delta |= (long long)((plane[k] >> (63 - r)) & 1) << k;
++		if ( delta & (1LL << (np-1)) )
++			delta -= 1LL << np;
++		L[r] = (int)((M - delta) / 2);
++	}
++}
++
+ void
+ LinearComplexity(int M, int n)
+ {
+-	int       i, ii, j, d, N, L, m, N_, parity, sign, K = 6;
++	static uint64_t	*work = NULL;
++	static int		*complexity = NULL;
++	static long		workSize = 0, complexitySize = 0;
++	int       i, ii, N, L, parity, sign, K = 6;
+ 	double    p_value, T_, mean, nu[7], chi2;
+ 	double    pi[7] = { 0.01047, 0.03125, 0.12500, 0.50000, 0.25000, 0.06250, 0.020833 };
+-	BitSequence  *T = NULL, *P = NULL, *B_ = NULL, *C = NULL;
++	long      need;
+ 	
+ 	N = (int)floor(n/M);
+-	if ( ((B_ = (BitSequence *) calloc(M, sizeof(BitSequence))) == NULL) ||
+-		 ((C  = (BitSequence *) calloc(M, sizeof(BitSequence))) == NULL) ||
+-		 ((P  = (BitSequence *) calloc(M, sizeof(BitSequence))) == NULL) ||
+-		 ((T  = (BitSequence *) calloc(M, sizeof(BitSequence))) == NULL) ) {
++	if ( M < 1 ) {
+ 		printf("Insufficient Memory for Work Space:: Linear Complexity Test\n");
+-		if ( B_ != NULL )
+-			free(B_);
+-		if ( C != NULL )
+-			free(C);
+-		if ( P != NULL )
+-			free(P);
+-		if ( T != NULL )
+-			free(T);
+ 		return;
+ 	}
+-
++	need = 3*(long)M + 7;
++	if ( need > workSize ) {
++		free(work);
++		if ( (work = (uint64_t *) malloc(need*sizeof(uint64_t))) == NULL ) {
++			workSize = 0;
++			printf("Insufficient Memory for Work Space:: Linear Complexity Test\n");
++			return;
++		}
++		workSize = need;
++	}
++	if ( N > complexitySize ) {
++		free(complexity);
++		if ( (complexity = (int *) malloc(N*sizeof(int))) == NULL ) {
++			complexitySize = 0;
++			printf("Insufficient Memory for Work Space:: Linear Complexity Test\n");
++			return;
++		}
++		complexitySize = N;
++	}
+ 
+ 	fprintf(stats[TEST_LINEARCOMPLEXITY], "-----------------------------------------------------\n");
+ 	fprintf(stats[TEST_LINEARCOMPLEXITY], "\tL I N E A R  C O M P L E X I T Y\n");
+@@ -43,56 +148,25 @@ LinearComplexity(int M, int n)
+ 	fprintf(stats[TEST_LINEARCOMPLEXITY], "-----------------------------------------------------\n");
+ 	fprintf(stats[TEST_LINEARCOMPLEXITY], "\tNote: %d bits were discarded!\n", n%M);
+ 
++	/* R: one zero word, then M words of block bits; C: M+2 words; B: M+4 words */
++	work[0] = 0;
++	for ( ii=0; ii<N; ii+=64 )
++		groupComplexity(M, ii, N - ii < 64 ? N - ii : 64, complexity + ii,
++						work + 1, work + M + 1, work + 2*(long)M + 3);
++
++	if ( (parity = (M+1)%2) == 0 )
++		sign = -1;
++	else
++		sign = 1;
++	mean = M/2.0 + (9.0+sign)/36.0 - 1.0/pow(2, M) * (M/3.0 + 2.0/9.0);
++	if ( (parity = M%2) == 0 )
++		sign = 1;
++	else
++		sign = -1;
+ 	for ( i=0; i<K+1; i++ )
+ 		nu[i] = 0.00;
+ 	for ( ii=0; ii<N; ii++ ) {
+-		for ( i=0; i<M; i++ ) {
+-			B_[i] = 0;
+-			C[i] = 0;
+-			T[i] = 0;
+-			P[i] = 0;
+-		}
+-		L = 0;
+-		m = -1;
+-		d = 0;
+-		C[0] = 1;
+-		B_[0] = 1;
+-		
+-		/* DETERMINE LINEAR COMPLEXITY */
+-		N_ = 0;
+-		while ( N_ < M ) {
+-			d = (int)epsilon[ii*M+N_];
+-			for ( i=1; i<=L; i++ )
+-				d += C[i] * epsilon[ii*M+N_-i];
+-			d = d%2;
+-			if ( d == 1 ) {
+-				for ( i=0; i<M; i++ ) {
+-					T[i] = C[i];
+-					P[i] = 0;
+-				}
+-				for ( j=0; j<M; j++ )
+-					if ( B_[j] == 1 )
+-						P[j+N_-m] = 1;
+-				for ( i=0; i<M; i++ )
+-					C[i] = (C[i] + P[i])%2;
+-				if ( L <= N_/2 ) {
+-					L = N_ + 1 - L;
+-					m = N_;
+-					for ( i=0; i<M; i++ )
+-						B_[i] = T[i];
+-				}
+-			}
+-			N_++;
+-		}
+-		if ( (parity = (M+1)%2) == 0 ) 
+-			sign = -1;
+-		else 
+-			sign = 1;
+-		mean = M/2.0 + (9.0+sign)/36.0 - 1.0/pow(2, M) * (M/3.0 + 2.0/9.0);
+-		if ( (parity = M%2) == 0 )
+-			sign = 1;
+-		else 
+-			sign = -1;
++		L = complexity[ii];
+ 		T_ = sign * (L - mean) + 2.0/9.0;
+ 		
+ 		if ( T_ <= -2.5 )
+@@ -117,11 +191,6 @@ LinearComplexity(int M, int n)
+ 		chi2 += pow(nu[i]-N*pi[i], 2) / (N*pi[i]);
+ 	p_value = cephes_igamc(K/2.0, chi2/2.0);
+ 
+-	fprintf(stats[TEST_LINEARCOMPLEXITY], "%9.6f%9.6f\n", chi2, p_value); fflush(stats[TEST_LINEARCOMPLEXITY]);
+-	fprintf(results[TEST_LINEARCOMPLEXITY], "%f\n", p_value); fflush(results[TEST_LINEARCOMPLEXITY]);
+-
+-	free(B_);
+-	free(P);
+-	free(C);
+-	free(T);
++	fprintf(stats[TEST_LINEARCOMPLEXITY], "%9.6f%9.6f\n", chi2, p_value);
++	fprintf(results[TEST_LINEARCOMPLEXITY], "%f\n", p_value);
+ }
+diff --git a/sts/src/longestRunOfOnes.c b/sts/src/longestRunOfOnes.c
+index 91f2797..459c662 100644
+--- a/sts/src/longestRunOfOnes.c
++++ b/sts/src/longestRunOfOnes.c
+@@ -4,17 +4,88 @@
+ #include <math.h>
+ #include <string.h>
+ #include "../include/externs.h"
++#include "../include/utilities.h"
+ #include "../include/cephes.h"  
+ 
+ /* * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * *
+                       L O N G E S T  R U N S  T E S T
+  * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * */
+ 
++/* Positions in x where length ones begin, the run running toward the low bits */
++static inline uint64_t
++runStarts(uint64_t x, int length)
++{
++	uint64_t	run = x, hit = ~0ULL;
++	int			covered = 0, step;
++
++	for ( step=1; step<=length; step*=2 ) {
++		if ( length & step ) {
++			hit &= run << covered;
++			covered += step;
++		}
++		run &= run << step;
++	}
++	return hit;
++}
++
++/* Longest run of ones inside x (63 for a word of ones) */
++static inline int
++longestInWord(uint64_t x)
++{
++	uint64_t	e[6], cur = ~0ULL, t;
++	int			i, len = 0;
++
++	e[0] = x;
++	for ( i=1; i<6; i++ )
++		e[i] = e[i-1] & (e[i-1] << (1 << (i-1)));
++	for ( i=5; i>=0; i-- ) {
++		t = cur & (e[i] << len);
++		if ( t ) {
++			cur = t;
++			len += 1 << i;
++		}
++	}
++	return len;
++}
++
++/*
++ * Longest run of ones among bits start .. start+len-1. Runs shorter than least are only
++ * known to be shorter, and the scan stops once a run longer than most has been seen.
++ */
++static int
++longestRun(long start, int len, int least, int most)
++{
++	uint64_t	x;
++	int			best = 0, run = 0, k, inner;
++
++	while ( (len > 0) && (best <= most) ) {
++		k = len < 64 ? len : 64;
++		x = bitWindow(epsilonWords, start);
++		if ( k < 64 )
++			x &= ~0ULL << (64 - k);
++		if ( x == ~0ULL )
++			run += 64;
++		else {
++			run += __builtin_clzll(~x);
++			if ( runStarts(x, least) ) {
++				inner = longestInWord(x);
++				best = inner > best ? inner : best;
++			}
++		}
++		best = run > best ? run : best;
++		if ( x != ~0ULL )
++			run = __builtin_ctzll(~x);
++		start += k;
++		len -= k;
++	}
++	return best;
++}
++
+ void
+ LongestRunOfOnes(int n)
+ {
+ 	double			pval, chi2, pi[7];
+-	int				run, v_n_obs, N, i, j, K, M, V[7];
++	int				v_n_obs, N, i, j, K, M, V[7];
+ 	unsigned int	nu[7] = { 0, 0, 0, 0, 0, 0, 0 };
+ 
+ 	if ( n < 128 ) {
+@@ -58,17 +129,7 @@ LongestRunOfOnes(int n)
+ 	
+ 	N = n/M;
+ 	for ( i=0; i<N; i++ ) {
+-		v_n_obs = 0;
+-		run = 0;
+-		for ( j=0; j<M; j++ ) {
+-			if ( epsilon[i*M+j] == 1 ) {
+-				run++;
+-				if ( run > v_n_obs )
+-					v_n_obs = run;
+-			}
+-			else
+-				run = 0;
+-		}
++		v_n_obs = longestRun((long)i*M, M, V[0], V[K]);
+ 		if ( v_n_obs < V[0] )
+ 			nu[0]++;
+ 		for ( j=0; j<=K; j++ ) {
+@@ -113,6 +174,6 @@ LongestRunOfOnes(int n)
+ 	if ( isNegative(pval) || isGreaterThanOne(pval) )
+ 		fprintf(stats[TEST_LONGEST_RUN], "WARNING:  P_VALUE IS OUT OF RANGE.\n");
+ 
+-	fprintf(stats[TEST_LONGEST_RUN], "%s\t\tp_value = %f\n\n", pval < ALPHA ? "FAILURE" : "SUCCESS", pval); fflush(stats[TEST_LONGEST_RUN]);
+-	fprintf(results[TEST_LONGEST_RUN], "%f\n", pval); fflush(results[TEST_LONGEST_RUN]);
++	fprintf(stats[TEST_LONGEST_RUN], "%s\t\tp_value = %f\n\n", pval < ALPHA ? "FAILURE" : "SUCCESS", pval);
++	fprintf(results[TEST_LONGEST_RUN], "%f\n", pval);
+ }
+diff --git a/sts/src/matrix.c b/sts/src/matrix.c
+index f3e597e..7085fba 100644
+--- a/sts/src/matrix.c
++++ b/sts/src/matrix.c
+@@ -1,5 +1,6 @@
+ #include <stdio.h>
+ #include <stdlib.h>
++#include <string.h>
+ #include "../include/externs.h"
+ #include "../include/matrix.h"
+ 
+@@ -7,158 +8,47 @@
+ R A N K  A L G O R I T H M  R O U T I N E S
+ * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * */
+ 
+-#define	MATRIX_FORWARD_ELIMINATION	0
+-#define	MATRIX_BACKWARD_ELIMINATION	1
+-
+-int
+-computeRank(int M, int Q, BitSequence **matrix)
+-{
+-	int		i, rank, m=MIN(M,Q);
+-	
+-	/* FORWARD APPLICATION OF ELEMENTARY ROW OPERATIONS */ 
+-	for ( i=0; i<m-1; i++ ) {
+-		if ( matrix[i][i] == 1 ) 
+-			perform_elementary_row_operations(MATRIX_FORWARD_ELIMINATION, i, M, Q, matrix);
+-		else { 	/* matrix[i][i] = 0 */
+-			if ( find_unit_element_and_swap(MATRIX_FORWARD_ELIMINATION, i, M, Q, matrix) == 1 ) 
+-				perform_elementary_row_operations(MATRIX_FORWARD_ELIMINATION, i, M, Q, matrix);
+-		}
+-	}
+-
+-	/* BACKWARD APPLICATION OF ELEMENTARY ROW OPERATIONS */ 
+-	for ( i=m-1; i>0; i-- ) {
+-		if ( matrix[i][i] == 1 )
+-			perform_elementary_row_operations(MATRIX_BACKWARD_ELIMINATION, i, M, Q, matrix);
+-		else { 	/* matrix[i][i] = 0 */
+-			if ( find_unit_element_and_swap(MATRIX_BACKWARD_ELIMINATION, i, M, Q, matrix) == 1 )
+-				perform_elementary_row_operations(MATRIX_BACKWARD_ELIMINATION, i, M, Q, matrix);
+-		}
+-	} 
+-
+-	rank = determine_rank(m, M, Q, matrix);
+-
+-	return rank;
+-}
+-
++/*
++ * Ranks over GF(2) of two 32x32 matrices, each held in 16 words with two 32-bit rows per
++ * word. The forward/backward elimination of the original byte-matrix code always ends with
++ * as many nonzero rows as the rank: after the forward pass the matrix is upper triangular,
++ * and every row the backward pass leaves without a pivot is already zero.
++ *
++ * Row k is used as column k of the transpose, which has the same rank; the bits of a
++ * 32-bit half are the transpose's rows, so a pivot needs no row swap. The two matrices go
++ * through the elimination together because each step waits on the one before it.
++ */
+ void
+-perform_elementary_row_operations(int flag, int i, int M, int Q, BitSequence **A)
+-{
+-	int		j, k;
+-	
+-	if ( flag == MATRIX_FORWARD_ELIMINATION ) {
+-		for ( j=i+1; j<M;  j++ )
+-			if ( A[j][i] == 1 ) 
+-				for ( k=i; k<Q; k++ ) 
+-					A[j][k] = (A[j][k] + A[i][k]) % 2;
+-	}
+-	else {
+-		for ( j=i-1; j>=0;  j-- )
+-			if ( A[j][i] == 1 )
+-				for ( k=0; k<Q; k++ )
+-					A[j][k] = (A[j][k] + A[i][k]) % 2;
+-	}
+-}
+-
+-int
+-find_unit_element_and_swap(int flag, int i, int M, int Q, BitSequence **A)
+-{ 
+-	int		index, row_op=0;
+-	
+-	if ( flag == MATRIX_FORWARD_ELIMINATION ) {
+-		index = i+1;
+-		while ( (index < M) && (A[index][i] == 0) ) 
+-			index++;
+-			if ( index < M )
+-				row_op = swap_rows(i, index, Q, A);
+-	}
+-	else {
+-		index = i-1;
+-		while ( (index >= 0) && (A[index][i] == 0) ) 
+-			index--;
+-			if ( index >= 0 )
+-				row_op = swap_rows(i, index, Q, A);
+-	}
+-	
+-	return row_op;
+-}
+-
+-int
+-swap_rows(int i, int index, int Q, BitSequence **A)
++computeRanks(const uint64_t *a, const uint64_t *b, int *rankA, int *rankB)
+ {
+-	int			p;
+-	BitSequence	temp;
+-	
+-	for ( p=0; p<Q; p++ ) {
+-		temp = A[i][p];
+-		A[i][p] = A[index][p];
+-		A[index][p] = temp;
+-	}
+-	
+-	return 1;
+-}
+-
+-int
+-determine_rank(int m, int M, int Q, BitSequence **A)
+-{
+-	int		i, j, rank, allZeroes;
+-	
+-	/* DETERMINE RANK, THAT IS, COUNT THE NUMBER OF NONZERO ROWS */
+-	
+-	rank = m;
+-	for ( i=0; i<M; i++ ) {
+-		allZeroes = 1; 
+-		for ( j=0; j<Q; j++)  {
+-			if ( A[i][j] == 1 ) {
+-				allZeroes = 0;
+-				break;
+-			}
+-		}
+-		if ( allZeroes == 1 )
+-			rank--;
+-	} 
+-	
+-	return rank;
+-}
+-
+-BitSequence**
+-create_matrix(int M, int Q)
+-{
+-	int			i;
+-	BitSequence	**matrix;
+-	
+-	if ( (matrix = (BitSequence **) calloc(M, sizeof(BitSequence *))) == NULL ) {
+-		printf("ERROR IN FUNCTION create_matrix:  Insufficient memory available.\n");
+-		
+-		return NULL;
+-	}
+-	else {
+-		for ( i=0; i<M; i++ ) {
+-			if ( (matrix[i] = calloc(Q, sizeof(BitSequence))) == NULL ) {
+-				printf("ERROR IN FUNCTION create_matrix: Insufficient memory for %dx%d matrix.\n", M, M);
+-
+-				return NULL;
+-			}
++	uint64_t	x[16], y[16], mx, my, bx, by;
++	uint32_t	usedX = 0, usedY = 0, cx, cy, rx, ry;
++	int			col, u, sx, sy, kx = 0, ky = 0;
++
++	memcpy(x, a, sizeof(x));
++	memcpy(y, b, sizeof(y));
++	for ( col=0; col<32; col++ ) {
++		cx = (uint32_t)(x[col >> 1] >> ((~col & 1) << 5)) & ~usedX;
++		cy = (uint32_t)(y[col >> 1] >> ((~col & 1) << 5)) & ~usedY;
++		/* without a pivot the step below changes nothing */
++		sx = cx ? __builtin_ctz(cx) : 0;
++		sy = cy ? __builtin_ctz(cy) : 0;
++		usedX |= cx & (0u - cx);
++		usedY |= cy & (0u - cy);
++		kx += cx != 0;
++		ky += cy != 0;
++		rx = cx & (cx - 1);
++		ry = cy & (cy - 1);
++		bx = ((uint64_t)rx << 32) | rx;
++		by = ((uint64_t)ry << 32) | ry;
++		/* columns before col are finished, so the word holding col-1 can change too */
++		for ( u=col >> 1; u<16; u++ ) {
++			mx = (x[u] >> sx) & 0x0000000100000001ULL;
++			my = (y[u] >> sy) & 0x0000000100000001ULL;
++			x[u] ^= bx & ((mx << 32) - mx);
++			y[u] ^= by & ((my << 32) - my);
+ 		}
+-		return matrix;
+ 	}
+-}
+-
+-void
+-def_matrix(int M, int Q, BitSequence **m,int k)
+-{
+-	int		i,j;
+-	
+-	for ( i=0; i<M; i++ ) 
+-		for ( j=0; j<Q; j++ )
+-			m[i][j] = epsilon[k*(M*Q)+j+i*M];
+-}
+-
+-void
+-delete_matrix(int M, BitSequence **matrix)
+-{
+-	int		i;
+-
+-	for ( i=0; i<M; i++ )
+-		free(matrix[i]);
+-	free(matrix);
++	*rankA = kx;
++	*rankB = ky;
+ }
+diff --git a/sts/src/nonOverlappingTemplateMatchings.c b/sts/src/nonOverlappingTemplateMatchings.c
+index 9020b0c..7ed395b 100644
+--- a/sts/src/nonOverlappingTemplateMatchings.c
++++ b/sts/src/nonOverlappingTemplateMatchings.c
+@@ -10,10 +10,23 @@
+           N O N O V E R L A P P I N G  T E M P L A T E  T E S T
+  * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * */
+ 
+-void
+-NonOverlappingTemplateMatchings(int m, int n)
++/*
++ * The templates of a length are read from their file once and kept for later streams; the
++ * reads are the original's (fscanf per bit, fseek past SKIP-1 lines), so the same templates
++ * are used. A template that cannot overlap itself is never skipped by the greedy scan, so its
++ * count in a block is the number of windows equal to it, and one histogram of the m-bit
++ * windows serves all such templates. Any other template takes the greedy scan.
++ */
++static int			loadedLength = -1, loadedCount, histogramOnly;
++static BitSequence	*loaded = NULL;			/* loadedCount templates of loadedLength values */
++static unsigned int	*loadedValue = NULL;	/* each template as an m-bit number, first bit on top */
++static char			*labels = NULL;			/* each template as printed, then a space */
++static int			*labelStart = NULL;
++
++static int
++loadTemplates(int m, const char *directory)
+ {
+-	int		numOfTemplates[100] = {0, 0, 2, 4, 6, 12, 20, 40, 74, 148, 284, 568, 1116,
++	int				numOfTemplates[100] = {0, 0, 2, 4, 6, 12, 20, 40, 74, 148, 284, 568, 1116,
+ 						2232, 4424, 8848, 17622, 35244, 70340, 140680, 281076, 562152};
+ 	/*----------------------------------------------------------------------------
+ 	NOTE:  Should additional templates lengths beyond 21 be desired, they must 
+@@ -21,34 +34,111 @@ NonOverlappingTemplateMatchings(int m, int n)
+ 	number of nonperiodic templates for that file be stored in the m-th 
+ 	position in the numOfTemplates variable.
+ 	----------------------------------------------------------------------------*/
+-	unsigned int	bit, W_obs, nu[6], *Wj = NULL; 
+-	FILE			*fp = NULL;
+-	double			sum, chi2, p_value, lambda, pi[6], varWj;
+-	int				i, j, jj, k, match, SKIP, M, N, K = 5;
++	unsigned int	bit = 0, value;
++	FILE			*fp;
++	int				jj, k, SKIP, count, total, used;
++
++	if ( m == loadedLength )
++		return 1;
++	if ( (fp = fopen(directory, "r")) == NULL )
++		return 0;
++	total = ((m >= 0) && (m < 100)) ? numOfTemplates[m] : 0;
++	if ( total < MAXNUMOFTEMPLATES )
++		SKIP = 1;
++	else
++		SKIP = (int)(total/MAXNUMOFTEMPLATES);
++	count = MIN(MAXNUMOFTEMPLATES, (int)total/SKIP);
++	free(loaded);
++	free(loadedValue);
++	free(labels);
++	free(labelStart);
++	loaded = (BitSequence *) malloc((size_t)count*m + 1);
++	loadedValue = (unsigned int *) malloc((count + 1)*sizeof(unsigned int));
++	labels = (char *) malloc((size_t)count*(4*m + 2) + 1);
++	labelStart = (int *) malloc((count + 1)*sizeof(int));
++	loadedLength = -1;
++	if ( (loaded == NULL) || (loadedValue == NULL) || (labels == NULL) || (labelStart == NULL) ) {
++		fclose(fp);
++		return 0;
++	}
++	histogramOnly = (m >= 1) && (m <= 20);
++	used = 0;
++	for ( jj=0; jj<count; jj++ ) {
++		labelStart[jj] = used;
++		value = 0;
++		for ( k=0; k<m; k++ ) {
++			fscanf(fp, "%d", &bit);
++			loaded[jj*m+k] = bit;
++			used += sprintf(labels + used, "%d", loaded[jj*m+k]);
++			if ( loaded[jj*m+k] > 1 )
++				histogramOnly = 0;
++			value = (value << 1) | (loaded[jj*m+k] & 1);
++		}
++		used += sprintf(labels + used, " ");
++		loadedValue[jj] = value;
++		/* a template that overlaps itself: some proper prefix equals the suffix */
++		for ( k=1; (k<m) && histogramOnly; k++ )
++			if ( (value >> k) == (value & ((1U << (m-k)) - 1)) )
++				histogramOnly = 0;
++		if ( SKIP > 1 )
++			fseek(fp, (long)(SKIP-1)*2*m, SEEK_CUR);
++	}
++	labelStart[count] = used;
++	fclose(fp);
++	loadedLength = m;
++	loadedCount = count;
++	return 1;
++}
++
++/* The original greedy scan of one template over block i */
++static unsigned int
++greedyCount(const BitSequence *sequence, int m, int M, int i)
++{
++	unsigned int	W_obs = 0;
++	long			pos;
++	int				j, k, match;
++
++	for ( j=0; j<M-m+1; j++ ) {
++		match = 1;
++		for ( k=0; k<m; k++ ) {
++			pos = (long)i*M + j + k;
++			if ( (int)sequence[k] != (int)((epsilonWords[pos >> 6] >> (63 - (pos & 63))) & 1) ) {
++				match = 0;
++				break;
++			}
++		}
++		if ( match == 1 ) {
++			W_obs++;
++			j += m-1;
++		}
++	}
++	return W_obs;
++}
++
++void
++NonOverlappingTemplateMatchings(int m, int n)
++{
++	static unsigned int	*hist = NULL, *Wj = NULL;
++	static double		*term = NULL;
++	static long			histSize = 0, WjSize = 0, termSize = 0;
++	static int			termLength = -1, termBlock = -1;
++	unsigned int	W_obs, *W;
++	double			chi2, p_value, lambda, varWj;
++	int				i, jj, k, M, N;
+ 	char			directory[100];
+-	BitSequence		*sequence = NULL;
+ 
+ 	N = 8;
+ 	M = n/N;
+ 
+-	if ( (Wj = (unsigned int*)calloc(N, sizeof(unsigned int))) == NULL ) {
+-		fprintf(stats[TEST_NONPERIODIC], "\tNONOVERLAPPING TEMPLATES TESTS ABORTED DUE TO ONE OF THE FOLLOWING : \n");
+-		fprintf(stats[TEST_NONPERIODIC], "\tInsufficient memory for required work space.\n");
+-		return;
+-	}
+ 	lambda = (M-m+1)/pow(2, m);
+ 	varWj = M*(1.0/pow(2.0, m) - (2.0*m-1.0)/pow(2.0, 2.0*m));
+ 	sprintf(directory, "templates/template%d", m);
+ 
+-	if ( ((isNegative(lambda)) || (isZero(lambda))) ||
+-		 ((fp = fopen(directory, "r")) == NULL) ||
+-		 ((sequence = (BitSequence *) calloc(m, sizeof(BitSequence))) == NULL) ) {
++	if ( ((isNegative(lambda)) || (isZero(lambda))) || !loadTemplates(m, directory) ) {
+ 		fprintf(stats[TEST_NONPERIODIC], "\tNONOVERLAPPING TEMPLATES TESTS ABORTED DUE TO ONE OF THE FOLLOWING : \n");
+ 		fprintf(stats[TEST_NONPERIODIC], "\tLambda (%f) not being positive!\n", lambda);
+ 		fprintf(stats[TEST_NONPERIODIC], "\tTemplate file <%s> not existing\n", directory);
+ 		fprintf(stats[TEST_NONPERIODIC], "\tInsufficient memory for required work space.\n");
+-		if ( sequence != NULL )
+-			free(sequence);
+ 	}
+ 	else {
+ 		fprintf(stats[TEST_NONPERIODIC], "\t\t  NONPERIODIC TEMPLATES TEST\n");
+@@ -61,60 +151,69 @@ NonOverlappingTemplateMatchings(int m, int n)
+ 		fprintf(stats[TEST_NONPERIODIC], "Template   W_1  W_2  W_3  W_4  W_5  W_6  W_7  W_8    Chi^2   P_value Assignment Index\n");
+ 		fprintf(stats[TEST_NONPERIODIC], "-------------------------------------------------------------------------------------\n");
+ 
+-		if ( numOfTemplates[m] < MAXNUMOFTEMPLATES )
+-			SKIP = 1;
+-		else
+-			SKIP = (int)(numOfTemplates[m]/MAXNUMOFTEMPLATES);
+-		numOfTemplates[m] = (int)numOfTemplates[m]/SKIP;
+-		
+-		sum = 0.0;
+-		for ( i=0; i<2; i++ ) {                      /* Compute Probabilities */
+-			pi[i] = exp(-lambda+i*log(lambda)-cephes_lgam(i+1));
+-			sum += pi[i];
+-		}
+-		pi[0] = sum;
+-		for ( i=2; i<=K; i++ ) {                      /* Compute Probabilities */
+-			pi[i-1] = exp(-lambda+i*log(lambda)-cephes_lgam(i+1));
+-			sum += pi[i-1];
++		if ( (long)loadedCount*N > WjSize ) {
++			free(Wj);
++			WjSize = (long)loadedCount*N;
++			if ( (Wj = (unsigned int *) malloc(WjSize*sizeof(unsigned int))) == NULL ) {
++				WjSize = 0;
++				return;
++			}
+ 		}
+-		pi[K] = 1 - sum;
+-
+-		for( jj=0; jj<MIN(MAXNUMOFTEMPLATES, numOfTemplates[m]); jj++ ) {
+-			sum = 0;
+-
+-			for ( k=0; k<m; k++ ) {
+-				fscanf(fp, "%d", &bit);
+-				sequence[k] = bit;
+-				fprintf(stats[TEST_NONPERIODIC], "%d", sequence[k]);
++		if ( histogramOnly && ((1L << m) > histSize) ) {
++			free(hist);
++			histSize = 1L << m;
++			if ( (hist = (unsigned int *) malloc(histSize*sizeof(unsigned int))) == NULL ) {
++				histSize = 0;
++				return;
+ 			}
+-			fprintf(stats[TEST_NONPERIODIC], " ");
+-			for ( k=0; k<=K; k++ )
+-				nu[k] = 0;
++		}
++		/* W[jj*N+i]: matches of template jj in block i */
++		W = Wj;
++		if ( histogramOnly ) {
++			memset(hist, 0, (1L << m)*sizeof(unsigned int));
+ 			for ( i=0; i<N; i++ ) {
+-				W_obs = 0;
+-				for ( j=0; j<M-m+1; j++ ) {
+-					match = 1;
+-					for ( k=0; k<m; k++ ) {
+-						if ( (int)sequence[k] != (int)epsilon[i*M+j+k] ) {
+-							match = 0;
+-							break;
+-						}
+-					}
+-					if ( match == 1 ) {
+-						W_obs++;
+-                        j += m-1;
+-                    }
++				windowCounts(hist, (long)i*M, M-m+1, m);
++				for ( jj=0; jj<loadedCount; jj++ ) {
++					W_obs = hist[loadedValue[jj]];
++					for ( k=0; k<i; k++ )
++						W_obs -= W[jj*N+k];
++					W[jj*N+i] = W_obs;
+ 				}
+-				Wj[i] = W_obs;
+ 			}
+-			sum = 0;
++		}
++		else {
++			for ( jj=0; jj<loadedCount; jj++ )
++				for ( i=0; i<N; i++ )
++					W[jj*N+i] = greedyCount(loaded + (long)jj*m, m, M, i);
++		}
++		
++		/* chi-square terms, memoized per count (negative: not yet computed); a count in a
++		   block is at most M/m */
++		if ( (termLength != m) || (termBlock != M) ) {
++			free(term);
++			termSize = M/(m > 0 ? m : 1) + 2;
++			if ( (term = (double *) malloc(termSize*sizeof(double))) == NULL ) {
++				termSize = 0;
++				termLength = -1;
++				return;
++			}
++			for ( k=0; k<termSize; k++ )
++				term[k] = -1;
++			termLength = m;
++			termBlock = M;
++		}
++		for ( jj=0; jj<loadedCount; jj++ ) {
++			fwrite(labels + labelStart[jj], 1, labelStart[jj+1] - labelStart[jj], stats[TEST_NONPERIODIC]);
+ 			chi2 = 0.0;                                   /* Compute Chi Square */
+ 			for ( i=0; i<N; i++ ) {
++				W_obs = W[jj*N+i];
+ 				if ( m == 10 )
+-					fprintf(stats[TEST_NONPERIODIC], "%3d  ", Wj[i]);
++					fprintf(stats[TEST_NONPERIODIC], "%3d  ", W_obs);
+ 				else
+-					fprintf(stats[TEST_NONPERIODIC], "%4d ", Wj[i]);
+-				chi2 += pow(((double)Wj[i] - lambda)/pow(varWj, 0.5), 2);
++					fprintf(stats[TEST_NONPERIODIC], "%4d ", W_obs);
++				if ( term[W_obs] < 0 )
++					term[W_obs] = pow(((double)W_obs - lambda)/pow(varWj, 0.5), 2);
++				chi2 += term[W_obs];
+ 			}
+ 			p_value = cephes_igamc(N/2.0, chi2/2.0);
+ 		
+@@ -122,17 +221,9 @@ NonOverlappingTemplateMatchings(int m, int n)
+ 				fprintf(stats[TEST_NONPERIODIC], "\t\tWARNING:  P_VALUE IS OUT OF RANGE.\n");
+ 
+ 			fprintf(stats[TEST_NONPERIODIC], "%9.6f %f %s %3d\n", chi2, p_value, p_value < ALPHA ? "FAILURE" : "SUCCESS", jj);
+-			if ( SKIP > 1 )
+-				fseek(fp, (long)(SKIP-1)*2*m, SEEK_CUR);
+-			fprintf(results[TEST_NONPERIODIC], "%f\n", p_value); fflush(results[TEST_NONPERIODIC]);
++			fprintf(results[TEST_NONPERIODIC], "%f\n", p_value);
+ 		}
+ 	}
+ 	
+-	fprintf(stats[TEST_NONPERIODIC], "\n"); fflush(stats[TEST_NONPERIODIC]);
+-	if ( sequence != NULL )
+-		free(sequence);
+-
+-	free(Wj);
+-    if ( fp != NULL )
+-        fclose(fp);
++	fprintf(stats[TEST_NONPERIODIC], "\n");
+ }
+diff --git a/sts/src/overlappingTemplateMatchings.c b/sts/src/overlappingTemplateMatchings.c
+index a8277ba..48559b8 100644
+--- a/sts/src/overlappingTemplateMatchings.c
++++ b/sts/src/overlappingTemplateMatchings.c
+@@ -11,28 +11,88 @@
+  * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * */
+ double	Pr(int u, double eta);
+ 
++static uint64_t	*runBuffer = NULL, *hitBuffer = NULL;
++static long		bufferWords = 0;
++
++/* dst[t] = a[t] & the 64 bits of b that start at bit 64t+s, for t < words */
++static void
++andShifted(uint64_t *dst, const uint64_t *a, const uint64_t *b, long words, long s)
++{
++	const uint64_t	*p = b + (s >> 6);
++	int				r = (int)(s & 63);
++	long			t;
++
++	if ( r == 0 )
++		for ( t=0; t<words; t++ )
++			dst[t] = a[t] & p[t];
++	else
++		for ( t=0; t<words; t++ )
++			dst[t] = a[t] & ((p[t] << r) | (p[t+1] >> (64 - r)));
++}
++
++/* Packed array with bit p set when bits p .. p+m-1 of the stream are all ones (m >= 1) */
++static const uint64_t *
++onesWindows(int n, int m)
++{
++	long			words = ((long)n + 63) / 64, need = words + m / 64 + 3, step, covered = 0;
++	const uint64_t	*run = epsilonWords, *hit = NULL;
++
++	if ( need > bufferWords ) {
++		free(runBuffer);
++		free(hitBuffer);
++		runBuffer = (uint64_t *)malloc(need * sizeof(uint64_t));
++		hitBuffer = (uint64_t *)malloc(need * sizeof(uint64_t));
++		if ( (runBuffer == NULL) || (hitBuffer == NULL) ) {
++			bufferWords = 0;
++			return NULL;
++		}
++		bufferWords = need;
++	}
++	memset(runBuffer + words, 0, (need - words) * sizeof(uint64_t));
++	/* run holds starts of runs of length step, hit of length covered */
++	for ( step=1; step<=m; step*=2 ) {
++		if ( m & step ) {
++			if ( hit == NULL ) {
++				if ( run == epsilonWords )
++					hit = run;
++				else {
++					memcpy(hitBuffer, run, words * sizeof(uint64_t));
++					hit = hitBuffer;
++				}
++			}
++			else {
++				andShifted(hitBuffer, hit, run, words, covered);
++				hit = hitBuffer;
++			}
++			covered += step;
++		}
++		if ( 2*step <= m ) {
++			andShifted(runBuffer, run, run, words, step);
++			run = runBuffer;
++		}
++	}
++	return hit;
++}
++
+ void
+ OverlappingTemplateMatchings(int m, int n)
+ {
+-	int				i, k, match;
++	int				i;
+ 	double			W_obs, eta, sum, chi2, p_value, lambda;
+-	int				M, N, j, K = 5;
++	int				M, N, K = 5;
+ 	unsigned int	nu[6] = { 0, 0, 0, 0, 0, 0 };
+ 	//double			pi[6] = { 0.143783, 0.139430, 0.137319, 0.124314, 0.106209, 0.348945 };
+ 	double			pi[6] = { 0.364091, 0.185659, 0.139381, 0.100571, 0.0704323, 0.139865 };
+-	BitSequence		*sequence;
++	const uint64_t	*hit = NULL;
+ 
+ 	M = 1032;
+ 	N = n/M;
+ 	
+-	if ( (sequence = (BitSequence *) calloc(m, sizeof(BitSequence))) == NULL ) {
++	if ( (m < 0) || ((m >= 1) && (m <= M) && (N > 0) && ((hit = onesWindows(n, m)) == NULL)) ) {
+ 		fprintf(stats[TEST_OVERLAPPING], "\t\t    OVERLAPPING TEMPLATE OF ALL ONES TEST\n");
+ 		fprintf(stats[TEST_OVERLAPPING], "\t\t---------------------------------------------\n");
+ 		fprintf(stats[TEST_OVERLAPPING], "\t\tTEMPLATE DEFINITION:  Insufficient memory, Overlapping Template Matchings test aborted!\n");
+ 	}
+-	else
+-		for ( i=0; i<m; i++ )
+-			sequence[i] = 1;
+ 	
+ 	lambda = (double)(M-m+1)/pow(2,m);
+ 	eta = lambda/2.0;
+@@ -44,16 +104,12 @@ OverlappingTemplateMatchings(int m, int n)
+ 	pi[K] = 1 - sum;
+ 
+ 	for ( i=0; i<N; i++ ) {
+-		W_obs = 0;
+-		for ( j=0; j<M-m+1; j++ ) {
+-			match = 1;
+-			for ( k=0; k<m; k++ ) {
+-				if ( sequence[k] != epsilon[i*M+j+k] )
+-					match = 0;
+-			}
+-			if ( match == 1 )
+-				W_obs++;
+-		}
++		if ( m < 1 )
++			W_obs = M-m+1;
++		else if ( (m > M) || (hit == NULL) )
++			W_obs = 0;
++		else
++			W_obs = rangeOnes(hit, (long)i*M, M-m+1);
+ 		if ( W_obs <= 4 )
+ 			nu[(int)W_obs]++;
+ 		else
+@@ -87,9 +143,8 @@ OverlappingTemplateMatchings(int m, int n)
+ 	if ( isNegative(p_value) || isGreaterThanOne(p_value) )
+ 		fprintf(stats[TEST_OVERLAPPING], "WARNING:  P_VALUE IS OUT OF RANGE.\n");
+ 
+-	free(sequence);
+-	fprintf(stats[TEST_OVERLAPPING], "%f %s\n\n", p_value, p_value < ALPHA ? "FAILURE" : "SUCCESS"); fflush(stats[TEST_OVERLAPPING]);
+-	fprintf(results[TEST_OVERLAPPING], "%f\n", p_value); fflush(results[TEST_OVERLAPPING]);
++	fprintf(stats[TEST_OVERLAPPING], "%f %s\n\n", p_value, p_value < ALPHA ? "FAILURE" : "SUCCESS");
++	fprintf(results[TEST_OVERLAPPING], "%f\n", p_value);
+ }
+ 
+ double
+diff --git a/sts/src/patterns.c b/sts/src/patterns.c
+new file mode 100644
+index 0000000..17fb442
+--- /dev/null
++++ b/sts/src/patterns.c
+@@ -0,0 +1,59 @@
++/* * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * *
++              W I N D O W  C O U N T S  O F  T H E  S T R E A M
++ * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * */
++
++#include <stdio.h>
++#include <string.h>
++#include "../include/externs.h"
++#include "../include/utilities.h"
++
++/* Adds the m-bit windows starting at start .. start+count-1 to counts (1 <= m <= 32) */
++void
++windowCounts(unsigned int *counts, long start, long count, int m)
++{
++	int			j, chunk = 65 - m;
++	uint64_t	x;
++
++	while ( count > 0 ) {
++		if ( chunk > count )
++			chunk = (int)count;
++		x = bitWindow(epsilonWords, start);
++		for ( j=0; j<chunk; j++ ) {
++			counts[x >> (64 - m)]++;
++			x <<= 1;
++		}
++		start += chunk;
++		count -= chunk;
++	}
++}
++
++/* counts[v] = number of i in 0..n-1 whose m bits i, i+1, ... (taken mod n) read v, first bit
++   on top (1 <= m <= 32) */
++void
++cyclicWindowCounts(unsigned int *counts, int m, int n)
++{
++	uint64_t		tail;
++	long			i, pos;
++	unsigned int	v;
++	int				j;
++
++	memset(counts, 0, ((size_t)1 << m)*sizeof(unsigned int));
++	if ( n < m ) {
++		for ( i=0; i<n; i++ ) {
++			v = 0;
++			for ( j=0; j<m; j++ ) {
++				pos = (i + j) % n;
++				v = (v << 1) | (int)((epsilonWords[pos >> 6] >> (63 - (pos & 63))) & 1);
++			}
++			counts[v]++;
++		}
++		return;
++	}
++	windowCounts(counts, 0, (long)n - m + 1, m);
++	if ( m > 1 ) {
++		/* the last m-1 windows wrap: bits n-m+1 .. n-1, then 0 .. m-2 */
++		tail = bitWindow(epsilonWords, (long)n - m + 1) >> (65 - m) << (65 - m) | epsilonWords[0] >> (m - 1);
++		for ( j=0; j<m-1; j++ )
++			counts[(tail << j) >> (64 - m)]++;
++	}
++}
+diff --git a/sts/src/randomExcursions.c b/sts/src/randomExcursions.c
+index 010b65d..1785fd5 100644
+--- a/sts/src/randomExcursions.c
++++ b/sts/src/randomExcursions.c
+@@ -3,6 +3,7 @@
+ #include <string.h>
+ #include <stdlib.h>
+ #include "../include/externs.h"
++#include "../include/utilities.h"
+ #include "../include/cephes.h"  
+ 
+ /* * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * *
+@@ -12,45 +13,23 @@
+ void
+ RandomExcursions(int n)
+ {
+-	int		b, i, j, k, J, x;
+-	int		cycleStart, cycleStop, *cycle = NULL, *S_k = NULL;
++	int		i, k, J, x;
+ 	int		stateX[8] = { -4, -3, -2, -1, 1, 2, 3, 4 };
+-	int		counter[8] = { 0, 0, 0, 0, 0, 0, 0, 0 };
+ 	double	p_value, sum, constraint, nu[6][8];
+ 	double	pi[5][6] = { {0.0000000000, 0.00000000000, 0.00000000000, 0.00000000000, 0.00000000000, 0.0000000000}, 
+ 						 {0.5000000000, 0.25000000000, 0.12500000000, 0.06250000000, 0.03125000000, 0.0312500000},
+ 						 {0.7500000000, 0.06250000000, 0.04687500000, 0.03515625000, 0.02636718750, 0.0791015625},
+ 						 {0.8333333333, 0.02777777778, 0.02314814815, 0.01929012346, 0.01607510288, 0.0803755143},
+ 						 {0.8750000000, 0.01562500000, 0.01367187500, 0.01196289063, 0.01046752930, 0.0732727051} };
++	const WalkSummary	*walk = walkSummary();
+ 	
+-	if ( ((S_k = (int *)calloc(n, sizeof(int))) == NULL) ||
+-		 ((cycle = (int *)calloc(MAX(1000, n/100), sizeof(int))) == NULL) ) {
+-		printf("Random Excursions Test:  Insufficent Work Space Allocated.\n");
+-		if ( S_k != NULL )
+-			free(S_k);
+-		if ( cycle != NULL )
+-			free(cycle);
++	if ( walk->zeros > MAX(1000, n/100) ) {
++		printf("ERROR IN FUNCTION randomExcursions:  EXCEEDING THE MAX NUMBER OF CYCLES EXPECTED\n.");
+ 		return;
+ 	}
+-	
+-	J = 0; 					/* DETERMINE CYCLES */
+-	S_k[0] = 2*(int)epsilon[0] - 1;
+-	for( i=1; i<n; i++ ) {
+-		S_k[i] = S_k[i-1] + 2*epsilon[i] - 1;
+-		if ( S_k[i] == 0 ) {
+-			J++;
+-			if ( J > MAX(1000, n/100) ) {
+-				printf("ERROR IN FUNCTION randomExcursions:  EXCEEDING THE MAX NUMBER OF CYCLES EXPECTED\n.");
+-				free(S_k);
+-				free(cycle);
+-				return;
+-			}
+-			cycle[J] = i;
+-		}
+-	}
+-	if ( S_k[n-1] != 0 )
++	J = walk->zeros;
++	if ( walk->S != 0 )
+ 		J++;
+-	cycle[J] = n;
+ 
+ 	fprintf(stats[TEST_RND_EXCURSION], "\t\t\t  RANDOM EXCURSIONS TEST\n");
+ 	fprintf(stats[TEST_RND_EXCURSION], "\t\t--------------------------------------------\n");
+@@ -72,34 +51,9 @@ RandomExcursions(int n)
+ 		fprintf(stats[TEST_RND_EXCURSION], "\t\t(c) Rejection Constraint = %f\n", constraint);
+ 		fprintf(stats[TEST_RND_EXCURSION], "\t\t-------------------------------------------\n");
+ 
+-		cycleStart = 0;
+-		cycleStop  = cycle[1];
+ 		for ( k=0; k<6; k++ )
+ 			for ( i=0; i<8; i++ )
+-				nu[k][i] = 0.;
+-		for ( j=1; j<=J; j++ ) {                           /* FOR EACH CYCLE */
+-			for ( i=0; i<8; i++ )
+-				counter[i] = 0;
+-			for ( i=cycleStart; i<cycleStop; i++ ) {
+-				if ( (S_k[i] >= 1 && S_k[i] <= 4) || (S_k[i] >= -4 && S_k[i] <= -1) ) {
+-					if ( S_k[i] < 0 )
+-						b = 4;
+-					else
+-						b = 3;
+-					counter[S_k[i]+b]++;
+-				}
+-			}
+-			cycleStart = cycle[j]+1;
+-			if ( j < J )
+-				cycleStop = cycle[j+1];
+-			
+-			for ( i=0; i<8; i++ ) {
+-				if ( (counter[i] >= 0) && (counter[i] <= 4) )
+-					nu[counter[i]][i]++;
+-				else if ( counter[i] >= 5 )
+-					nu[5][i]++;
+-			}
+-		}
++				nu[k][i] = walk->cycles[k][i];
+ 		
+ 		for ( i=0; i<8; i++ ) {
+ 			x = stateX[i];
+@@ -113,10 +67,8 @@ RandomExcursions(int n)
+ 
+ 			fprintf(stats[TEST_RND_EXCURSION], "%s\t\tx = %2d chi^2 = %9.6f p_value = %f\n",
+ 					p_value < ALPHA ? "FAILURE" : "SUCCESS", x, sum, p_value);
+-			fprintf(results[TEST_RND_EXCURSION], "%f\n", p_value); fflush(results[TEST_RND_EXCURSION]);
++			fprintf(results[TEST_RND_EXCURSION], "%f\n", p_value);
+ 		}
+ 	} 
+-	fprintf(stats[TEST_RND_EXCURSION], "\n"); fflush(stats[TEST_RND_EXCURSION]);
+-	free(S_k);
+-	free(cycle);
++	fprintf(stats[TEST_RND_EXCURSION], "\n");
+ }
+diff --git a/sts/src/randomExcursionsVariant.c b/sts/src/randomExcursionsVariant.c
+index 4a2b4de..3fd87b9 100644
+--- a/sts/src/randomExcursionsVariant.c
++++ b/sts/src/randomExcursionsVariant.c
+@@ -3,6 +3,7 @@
+ #include <string.h>
+ #include <stdlib.h>
+ #include "../include/externs.h"
++#include "../include/utilities.h"
+ #include "../include/cephes.h"
+ 
+ /* * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * *
+@@ -12,22 +13,13 @@
+ void
+ RandomExcursionsVariant(int n)
+ {
+-	int		i, p, J, x, constraint, count, *S_k;
++	int		i, p, J, x, constraint, count;
+ 	int		stateX[18] = { -9, -8, -7, -6, -5, -4, -3, -2, -1, 1, 2, 3, 4, 5, 6, 7, 8, 9 };
+ 	double	p_value;
++	const WalkSummary	*walk = walkSummary();
+ 	
+-	if ( (S_k = (int *)calloc(n, sizeof(int))) == NULL ) {
+-		fprintf(stats[TEST_RND_EXCURSION_VAR], "\t\tRANDOM EXCURSIONS VARIANT: Insufficent memory allocated.\n");
+-		return;
+-	}
+-	J = 0;
+-	S_k[0] = 2*(int)epsilon[0] - 1;
+-	for ( i=1; i<n; i++ ) {
+-		S_k[i] = S_k[i-1] + 2*epsilon[i] - 1;
+-		if ( S_k[i] == 0 )
+-			J++;
+-	}
+-	if ( S_k[n-1] != 0 )
++	J = walk->zeros;
++	if ( walk->S != 0 )
+ 		J++;
+ 
+ 	fprintf(stats[TEST_RND_EXCURSION_VAR], "\t\t\tRANDOM EXCURSIONS VARIANT TEST\n");
+@@ -49,19 +41,15 @@ RandomExcursionsVariant(int n)
+ 	else {
+ 		for ( p=0; p<=17; p++ ) {
+ 			x = stateX[p];
+-			count = 0;
+-			for ( i=0; i<n; i++ )
+-				if ( S_k[i] == x )
+-					count++;
++			count = walk->visits[x+9];
+ 			p_value = erfc(fabs(count-J)/(sqrt(2.0*J*(4.0*fabs(x)-2))));
+ 
+ 			if ( isNegative(p_value) || isGreaterThanOne(p_value) )
+ 				fprintf(stats[TEST_RND_EXCURSION_VAR], "\t\t(b) WARNING: P_VALUE IS OUT OF RANGE.\n");
+ 			fprintf(stats[TEST_RND_EXCURSION_VAR], "%s\t\t", p_value < ALPHA ? "FAILURE" : "SUCCESS");
+ 			fprintf(stats[TEST_RND_EXCURSION_VAR], "(x = %2d) Total visits = %4d; p-value = %f\n", x, count, p_value);
+-			fprintf(results[TEST_RND_EXCURSION_VAR], "%f\n", p_value); fflush(results[TEST_RND_EXCURSION_VAR]);
++			fprintf(results[TEST_RND_EXCURSION_VAR], "%f\n", p_value);
+ 		}
+ 	}
+-	fprintf(stats[TEST_RND_EXCURSION_VAR], "\n"); fflush(stats[TEST_RND_EXCURSION_VAR]);
+-	free(S_k);
++	fprintf(stats[TEST_RND_EXCURSION_VAR], "\n");
+ }
+diff --git a/sts/src/rank.c b/sts/src/rank.c
+index 6594974..ddd68e3 100644
+--- a/sts/src/rank.c
++++ b/sts/src/rank.c
+@@ -13,9 +13,10 @@
+ void
+ Rank(int n)
+ {
+-	int			N, i, k, r;
+-	double		p_value, product, chi_squared, arg1, p_32, p_31, p_30, R, F_32, F_31, F_30;
+-	BitSequence	**matrix = create_matrix(32, 32);
++	int				N, i, k, r, other, ranks[2];
++	double			p_value, product, chi_squared, arg1, R, F_32, F_31, F_30;
++	static double	p_32, p_31, p_30;
++	static int		ready = 0;
+ 	
+ 	N = n/(32*32);
+ 	if ( isZero(N) ) {
+@@ -24,32 +25,35 @@ Rank(int n)
+ 		p_value = 0.00;
+ 	}
+ 	else {
+-		r = 32;					/* COMPUTE PROBABILITIES */
+-		product = 1;
+-		for ( i=0; i<=r-1; i++ )
+-			product *= ((1.e0-pow(2, i-32))*(1.e0-pow(2, i-32)))/(1.e0-pow(2, i-r));
+-		p_32 = pow(2, r*(32+32-r)-32*32) * product;
++		if ( !ready ) {
++			r = 32;					/* COMPUTE PROBABILITIES */
++			product = 1;
++			for ( i=0; i<=r-1; i++ )
++				product *= ((1.e0-pow(2, i-32))*(1.e0-pow(2, i-32)))/(1.e0-pow(2, i-r));
++			p_32 = pow(2, r*(32+32-r)-32*32) * product;
+ 		
+-		r = 31;
+-		product = 1;
+-		for ( i=0; i<=r-1; i++ )
+-			product *= ((1.e0-pow(2, i-32))*(1.e0-pow(2, i-32)))/(1.e0-pow(2, i-r));
+-		p_31 = pow(2, r*(32+32-r)-32*32) * product;
++			r = 31;
++			product = 1;
++			for ( i=0; i<=r-1; i++ )
++				product *= ((1.e0-pow(2, i-32))*(1.e0-pow(2, i-32)))/(1.e0-pow(2, i-r));
++			p_31 = pow(2, r*(32+32-r)-32*32) * product;
+ 		
+-		p_30 = 1 - (p_32+p_31);
++			p_30 = 1 - (p_32+p_31);
++			ready = 1;
++		}
+ 		
+ 		F_32 = 0;
+ 		F_31 = 0;
+-		for ( k=0; k<N; k++ ) {			/* FOR EACH 32x32 MATRIX   */
+-			def_matrix(32, 32, matrix, k);
+-#if (DISPLAY_MATRICES == 1)
+-			display_matrix(32, 32, matrix);
+-#endif
+-			R = computeRank(32, 32, matrix);
+-			if ( R == 32 )
+-				F_32++;			/* DETERMINE FREQUENCIES */
+-			if ( R == 31 )
+-				F_31++;
++		for ( k=0; k<N; k+=2 ) {			/* FOR EACH 32x32 MATRIX, TWO AT A TIME */
++			other = (k+1 < N) ? k+1 : k;
++			computeRanks(epsilonWords + 16*(long)k, epsilonWords + 16*(long)other, &ranks[0], &ranks[1]);
++			for ( i=0; (i<2) && (k+i<N); i++ ) {
++				R = ranks[i];
++				if ( R == 32 )
++					F_32++;			/* DETERMINE FREQUENCIES */
++				if ( R == 31 )
++					F_31++;
++			}
+ 		}
+ 		F_30 = (double)N - (F_32+F_31);
+ 		
+@@ -77,11 +81,7 @@ Rank(int n)
+ 		p_value = exp(arg1);
+ 		if ( isNegative(p_value) || isGreaterThanOne(p_value) )
+ 			fprintf(stats[TEST_RANK], "WARNING:  P_VALUE IS OUT OF RANGE.\n");
+-
+-		for ( i=0; i<32; i++ )				/* DEALLOCATE MATRIX  */
+-			free(matrix[i]);
+-		free(matrix);
+ 	}
+-	fprintf(stats[TEST_RANK], "%s\t\tp_value = %f\n\n", p_value < ALPHA ? "FAILURE" : "SUCCESS", p_value); fflush(stats[TEST_RANK]);
+-	fprintf(results[TEST_RANK], "%f\n", p_value); fflush(results[TEST_RANK]);
++	fprintf(stats[TEST_RANK], "%s\t\tp_value = %f\n\n", p_value < ALPHA ? "FAILURE" : "SUCCESS", p_value);
++	fprintf(results[TEST_RANK], "%f\n", p_value);
+ }
+diff --git a/sts/src/runs.c b/sts/src/runs.c
+index 2622682..c08fdc0 100644
+--- a/sts/src/runs.c
++++ b/sts/src/runs.c
+@@ -3,22 +3,33 @@
+ #include <string.h>
+ #include <stdlib.h>
+ #include "../include/externs.h"
++#include "../include/utilities.h"
+ #include "../include/cephes.h"
+ 
+ /* * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * *
+                               R U N S  T E S T 
+  * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * */
+ 
++/* Number of k in 1..n-1 with epsilon[k] != epsilon[k-1] */
++static long
++transitions(int n)
++{
++	const uint64_t	*w = epsilonWords;
++	long			k, words = ((long)n + 63) / 64, count = 0;
++
++	/* bit i of x ^ (x shifted by one) compares bits i and i+1; past bit n-1 the words are zero */
++	for ( k=0; k<words; k++ )
++		count += popcount64(w[k] ^ ((w[k] << 1) | (w[k+1] >> 63)));
++	return count - (long)((w[(n-1) >> 6] >> (63 - (n-1) % 64)) & 1);
++}
++
+ void
+ Runs(int n)
+ {
+-	int		S, k;
++	int		S;
+ 	double	pi, V, erfc_arg, p_value;
+ 
+-	S = 0;
+-	for ( k=0; k<n; k++ )
+-		if ( epsilon[k] )
+-			S++;
++	S = sequenceOnes();
+ 	pi = (double)S / (double)n;
+ 
+ 	if ( fabs(pi - 0.5) > (2.0 / sqrt(n)) ) {
+@@ -29,10 +40,7 @@ Runs(int n)
+ 	}
+ 	else {
+ 
+-		V = 1;
+-		for ( k=1; k<n; k++ )
+-			if ( epsilon[k] != epsilon[k-1] )
+-				V++;
++		V = (double)(1 + transitions(n));
+ 	
+ 		erfc_arg = fabs(V - 2.0 * n * pi * (1-pi)) / (2.0 * pi * (1-pi) * sqrt(2*n));
+ 		p_value = erfc(erfc_arg);
+@@ -50,8 +58,8 @@ Runs(int n)
+ 		if ( isNegative(p_value) || isGreaterThanOne(p_value) )
+ 			fprintf(stats[TEST_RUNS], "WARNING:  P_VALUE IS OUT OF RANGE.\n");
+ 
+-		fprintf(stats[TEST_RUNS], "%s\t\tp_value = %f\n\n", p_value < ALPHA ? "FAILURE" : "SUCCESS", p_value); fflush(stats[TEST_RUNS]);
++		fprintf(stats[TEST_RUNS], "%s\t\tp_value = %f\n\n", p_value < ALPHA ? "FAILURE" : "SUCCESS", p_value);
+ 	}
+ 
+-	fprintf(results[TEST_RUNS], "%f\n", p_value); fflush(results[TEST_RUNS]);
++	fprintf(results[TEST_RUNS], "%f\n", p_value);
+ }
+diff --git a/sts/src/serial.c b/sts/src/serial.c
+index 9461502..fdfda9b 100644
+--- a/sts/src/serial.c
++++ b/sts/src/serial.c
+@@ -2,16 +2,24 @@
+ #include <math.h>
+ #include <string.h>
+ #include <stdlib.h>
++#include <stdint.h>
+ #include "../include/externs.h"
++#include "../include/utilities.h"
+ #include "../include/cephes.h"  
+ 
+ double psi2(int m, int n);
+ 
++/* Counts of the cyclic windows of the current stream, for window length countsLength */
++static unsigned int	*counts = NULL;
++static long			countsSize = 0;
++static int			countsLength = -1;
++
+ void
+ Serial(int m, int n)
+ {
+ 	double	p_value1, p_value2, psim0, psim1, psim2, del1, del2;
+ 	
++	countsLength = -1;
+ 	psim0 = psi2(m, n);
+ 	psim1 = psi2(m-1, n);
+ 	psim2 = psi2(m-2, n);
+@@ -36,43 +44,55 @@ Serial(int m, int n)
+ 	fprintf(stats[TEST_SERIAL], "%s\t\tp_value1 = %f\n", p_value1 < ALPHA ? "FAILURE" : "SUCCESS", p_value1);
+ 	fprintf(results[TEST_SERIAL], "%f\n", p_value1);
+ 
+-	fprintf(stats[TEST_SERIAL], "%s\t\tp_value2 = %f\n\n", p_value2 < ALPHA ? "FAILURE" : "SUCCESS", p_value2); fflush(stats[TEST_SERIAL]);
+-	fprintf(results[TEST_SERIAL], "%f\n", p_value2); fflush(results[TEST_SERIAL]);
++	fprintf(stats[TEST_SERIAL], "%s\t\tp_value2 = %f\n\n", p_value2 < ALPHA ? "FAILURE" : "SUCCESS", p_value2);
++	fprintf(results[TEST_SERIAL], "%f\n", p_value2);
+ }
+ 
++/*
++ * The counts of the m-bit patterns are those of the (m+1)-bit patterns summed over the last
++ * bit, so after the first call the next shorter length needs no pass over the stream.
++ * The squares are exact integers: while their total stays below 2^53 every partial sum of
++ * the original double loop is exact too, so the integer total converted once is that sum.
++ */
+ double
+ psi2(int m, int n)
+ {
+-	int				i, j, k, powLen;
+-	double			sum, numOfBlocks;
+-	unsigned int	*P;
++	long		i;
++	uint64_t	total;
++	double		sum;
+ 	
+ 	if ( (m == 0) || (m == -1) )
+ 		return 0.0;
+-	numOfBlocks = n;
+-	powLen = (int)pow(2, m+1)-1;
+-	if ( (P = (unsigned int*)calloc(powLen,sizeof(unsigned int)))== NULL ) {
+-		fprintf(stats[TEST_SERIAL], "Serial Test:  Insufficient memory available.\n");
+-		fflush(stats[TEST_SERIAL]);
+-		return 0.0;
++	if ( (m >= 1) && (countsLength == m + 1) ) {
++		for ( i=0; i<(1L << m); i++ )
++			counts[i] = counts[2*i] + counts[2*i+1];
+ 	}
+-	for ( i=1; i<powLen-1; i++ )
+-		P[i] = 0;	  /* INITIALIZE NODES */
+-	for ( i=0; i<numOfBlocks; i++ ) {		 /* COMPUTE FREQUENCY */
+-		k = 1;
+-		for ( j=0; j<m; j++ ) {
+-			if ( epsilon[(i+j)%n] == 0 )
+-				k *= 2;
+-			else if ( epsilon[(i+j)%n] == 1 )
+-				k = 2*k+1;
++	else {
++		if ( (m >= 1) && (m <= 30) && ((1L << m) > countsSize) ) {
++			free(counts);
++			countsSize = 1L << m;
++			if ( (counts = (unsigned int *) malloc(countsSize*sizeof(unsigned int))) == NULL )
++				countsSize = 0;
+ 		}
+-		P[k-1]++;
++		if ( (m < 1) || (m > 30) || (counts == NULL) ) {
++			fprintf(stats[TEST_SERIAL], "Serial Test:  Insufficient memory available.\n");
++			countsLength = -1;
++			return 0.0;
++		}
++		cyclicWindowCounts(counts, m, n);
++	}
++	countsLength = m;
++	total = 0;
++	for ( i=0; i<(1L << m); i++ )
++		total += (uint64_t)counts[i] * counts[i];
++	if ( total < (1ULL << 53) )
++		sum = (double)total;
++	else {
++		sum = 0.0;
++		for ( i=0; i<(1L << m); i++ )
++			sum += pow(counts[i], 2);
+ 	}
+-	sum = 0.0;
+-	for ( i=(int)pow(2, m)-1; i<(int)pow(2, m+1)-1; i++ )
+-		sum += pow(P[i], 2);
+ 	sum = (sum * pow(2, m)/(double)n) - (double)n;
+-	free(P);
+ 	
+ 	return sum;
+ }
+diff --git a/sts/src/universal.c b/sts/src/universal.c
+index bde1827..b730e58 100644
+--- a/sts/src/universal.c
++++ b/sts/src/universal.c
+@@ -10,12 +10,61 @@
+                          U N I V E R S A L  T E S T
+  * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * */
+ 
++/* log(gap)/log(2) for every gap seen so far, negative where not computed yet */
++static double	*log2Gap = NULL;
++static long		log2GapSize = 0;
++
++static int
++reserveLog2Gap(long size)
++{
++	double	*grown;
++	long	gap;
++
++	if ( size > log2GapSize ) {
++		if ( (grown = (double *)realloc(log2Gap, size * sizeof(double))) == NULL )
++			return 0;
++		log2Gap = grown;
++		for ( gap=log2GapSize; gap<size; gap++ )
++			log2Gap[gap] = -1;
++		log2GapSize = size;
++	}
++	return 1;
++}
++
++/* Reads the stream L bits at a time; bits holds the unread part of the current word, on top */
++typedef struct {
++	const uint64_t	*next;
++	uint64_t		bits;
++	int				avail;
++} BlockReader;
++
++static inline long
++nextBlock(BlockReader *r, int L)
++{
++	uint64_t	word;
++	long		value;
++
++	if ( r->avail >= L ) {
++		value = (long)(r->bits >> (64 - L));
++		r->bits <<= L;
++		r->avail -= L;
++	}
++	else {
++		word = *r->next++;
++		value = (long)((r->bits >> (64 - L)) | (word >> (64 - L + r->avail)));
++		r->bits = word << (L - r->avail);
++		r->avail += 64 - L;
++	}
++	return value;
++}
++
+ void
+ Universal(int n)
+ {
+-	int		i, j, p, L, Q, K;
+-	double	arg, sqrt2, sigma, phi, sum, p_value, c;
+-	long	*T, decRep;
++	int			i, p, L, Q, K;
++	double		arg, sqrt2, sigma, phi, sum, p_value, c, log2gap;
++	long		*T, decRep, gap;
++	BlockReader	reader;
+ 	double	expected_value[17] = { 0, 0, 0, 0, 0, 0, 5.2177052, 6.1962507, 7.1836656,
+ 				8.1764248, 9.1723243, 10.170032, 11.168765,
+ 				12.168070, 13.167693, 14.167488, 15.167379 };
+@@ -43,7 +92,7 @@ Universal(int n)
+ 	K = (int) (floor(n/L) - (double)Q);	 		    /* BLOCKS TO TEST */
+ 	
+ 	p = (int)pow(2, L);
+-	if ( (L < 6) || (L > 16) || ((double)Q < 10*pow(2, L)) ||
++	if ( (L < 6) || (L > 16) || ((double)Q < 10*pow(2, L)) || !reserveLog2Gap((long)Q + K + 1) ||
+ 		 ((T = (long *)calloc(p, sizeof(long))) == NULL) ) {
+ 		fprintf(stats[TEST_UNIVERSAL], "\t\tUNIVERSAL STATISTICAL TEST\n");
+ 		fprintf(stats[TEST_UNIVERSAL], "\t\t---------------------------------------------\n");
+@@ -52,25 +101,25 @@ Universal(int n)
+ 		fprintf(stats[TEST_UNIVERSAL], "\t\t-OR- :  Unable to allocate T.\n");
+ 		return;
+ 	}
+-	
+ 	/* COMPUTE THE EXPECTED:  Formula 16, in Marsaglia's Paper */
+ 	c = 0.7 - 0.8/(double)L + (4 + 32/(double)L)*pow(K, -3/(double)L)/15;
+ 	sigma = c * sqrt(variance[L]/(double)K);
+ 	sqrt2 = sqrt(2);
+ 	sum = 0.0;
+-	for ( i=0; i<p; i++ )
+-		T[i] = 0;
++	reader.next = epsilonWords + 1;
++	reader.bits = epsilonWords[0];
++	reader.avail = 64;
+ 	for ( i=1; i<=Q; i++ ) {		/* INITIALIZE TABLE */
+-		decRep = 0;
+-		for ( j=0; j<L; j++ )
+-			decRep += epsilon[(i-1)*L+j] * (long)pow(2, L-1-j);
++		decRep = nextBlock(&reader, L);
+ 		T[decRep] = i;
+ 	}
+ 	for ( i=Q+1; i<=Q+K; i++ ) { 	/* PROCESS BLOCKS */
+-		decRep = 0;
+-		for ( j=0; j<L; j++ )
+-			decRep += epsilon[(i-1)*L+j] * (long)pow(2, L-1-j);
+-		sum += log(i - T[decRep])/log(2);
++		decRep = nextBlock(&reader, L);
++		gap = i - T[decRep];
++		log2gap = log2Gap[gap];
++		if ( log2gap < 0 )
++			log2gap = log2Gap[gap] = log(gap)/log(2);
++		sum += log2gap;
+ 		T[decRep] = i;
+ 	}
+ 	phi = (double)(sum/(double)K);
+@@ -95,8 +144,8 @@ Universal(int n)
+ 	if ( isNegative(p_value) || isGreaterThanOne(p_value) )
+ 		fprintf(stats[TEST_UNIVERSAL], "\t\tWARNING:  P_VALUE IS OUT OF RANGE\n");
+ 
+-	fprintf(stats[TEST_UNIVERSAL], "%s\t\tp_value = %f\n\n", p_value < ALPHA ? "FAILURE" : "SUCCESS", p_value); fflush(stats[TEST_UNIVERSAL]);
+-	fprintf(results[TEST_UNIVERSAL], "%f\n", p_value); fflush(results[TEST_UNIVERSAL]);
++	fprintf(stats[TEST_UNIVERSAL], "%s\t\tp_value = %f\n\n", p_value < ALPHA ? "FAILURE" : "SUCCESS", p_value);
++	fprintf(results[TEST_UNIVERSAL], "%f\n", p_value);
+ 	
+ 	free(T);
+-}
+\ No newline at end of file
++}
+diff --git a/sts/src/utilities.c b/sts/src/utilities.c
+index 53cbd66..34df05c 100644
+--- a/sts/src/utilities.c
++++ b/sts/src/utilities.c
+@@ -4,6 +4,7 @@ U T I L I T I E S
+ 
+ #include <stdio.h>
+ #include <stdlib.h>
++#include <string.h>
+ #include <math.h>
+ #include <time.h>
+ #include "../include/externs.h"
+@@ -11,6 +12,18 @@ U T I L I T I E S
+ #include "../include/generators.h"
+ #include "../include/stat_fncs.h"
+ 
++#define ASCII_BUFFER	(1 << 20)
++
++static long				wordsAllocated;
++static int				onesCount;
++static unsigned long	sequenceId;
++
++static unsigned char	*asciiBuffer;
++static size_t			asciiStart, asciiEnd;
++static int				asciiAtEnd;
++
++static void	runTests(void);
++
+ int
+ displayGeneratorOptions()
+ {
+@@ -256,75 +269,205 @@ fileBasedBitStreams(char *streamFile)
+ }
+ 
+ 
++static int
++allocateSequence(void)
++{
++	long	words = ((long)tp.n + 63) / 64 + 2;
++
++	if ( words > wordsAllocated ) {
++		free(epsilonWords);
++		if ( (epsilonWords = (uint64_t *) calloc(words, sizeof(uint64_t))) == NULL ) {
++			wordsAllocated = 0;
++			return 0;
++		}
++		wordsAllocated = words;
++	}
++	return 1;
++}
++
++
++/* Called once the packed words of a new stream are in place */
++static void
++sequenceLoaded(void)
++{
++	long	full = tp.n / 64, words = ((long)tp.n + 63) / 64;
++
++	if ( tp.n % 64 )
++		epsilonWords[full] &= ~0ULL << (64 - tp.n % 64);
++	epsilonWords[words] = 0;
++	epsilonWords[words+1] = 0;
++	onesCount = popcountWords(epsilonWords, words);
++	sequenceId++;
++}
++
++
++static inline uint64_t
++load64be(const unsigned char *p)
++{
++	return ((uint64_t)p[0] << 56) | ((uint64_t)p[1] << 48) | ((uint64_t)p[2] << 40) | ((uint64_t)p[3] << 32) |
++		   ((uint64_t)p[4] << 24) | ((uint64_t)p[5] << 16) | ((uint64_t)p[6] << 8) | (uint64_t)p[7];
++}
++
++
++static inline uint64_t
++load64le(const unsigned char *p)
++{
++	return (uint64_t)p[0] | ((uint64_t)p[1] << 8) | ((uint64_t)p[2] << 16) | ((uint64_t)p[3] << 24) |
++		   ((uint64_t)p[4] << 32) | ((uint64_t)p[5] << 40) | ((uint64_t)p[6] << 48) | ((uint64_t)p[7] << 56);
++}
++
++
++static void
++fillAsciiBuffer(FILE *fp)
++{
++	size_t	left = asciiEnd - asciiStart;
++
++	memmove(asciiBuffer, asciiBuffer + asciiStart, left);
++	asciiStart = 0;
++	asciiEnd = left;
++	asciiEnd += fread(asciiBuffer + asciiEnd, 1, ASCII_BUFFER - asciiEnd, fp);
++	if ( asciiEnd < ASCII_BUFFER )
++		asciiAtEnd = 1;
++	/* past the end of the data the buffer reads as blanks */
++	memset(asciiBuffer + asciiEnd, ' ', 8);
++}
++
++
++/* The top bit of each byte of the eight characters in x that is not a 0 or a 1 */
++static inline uint64_t
++nonDigits(uint64_t x)
++{
++	uint64_t	y = (x ^ 0x3030303030303030ULL) & 0xFEFEFEFEFEFEFEFEULL;
++
++	return (((y & 0x7F7F7F7F7F7F7F7FULL) + 0x7F7F7F7F7F7F7F7FULL) | y) & 0x8080808080808080ULL;
++}
++
++
++/* The low bits of the eight characters in x as one byte, the first character on top */
++static inline uint64_t
++digitByte(uint64_t x)
++{
++	return ((x & 0x0101010101010101ULL) * 0x8040201008040201ULL) >> 56;
++}
++
++
++/* Reads the next n digits into epsilonWords, skipping whitespace; returns the count read */
++static int
++readAsciiBits(FILE *fp, int n)
++{
++	uint64_t			acc = 0, x, nondigit, b, bad, v;
++	int					got = 0, accBits = 0, lead, take, r, j;
++	long				k = 0;
++	const unsigned char	*p;
++
++	while ( got < n ) {
++		if ( asciiStart + 64 > asciiEnd && !asciiAtEnd )
++			fillAsciiBuffer(fp);
++		if ( asciiStart >= asciiEnd )
++			break;
++		p = asciiBuffer + asciiStart;
++		x = load64le(p);
++		nondigit = nonDigits(x);
++		if ( !nondigit && (n - got >= 64) && (asciiStart + 64 <= asciiEnd) && !nonDigits(load64le(p + 56)) ) {
++			/* 64 digits in a row, as in files with long lines */
++			v = digitByte(x);
++			bad = 0;
++			for ( j=8; j<64; j+=8 ) {
++				x = load64le(p + j);
++				bad |= nonDigits(x);
++				v = (v << 8) | digitByte(x);
++			}
++			if ( !bad ) {
++				epsilonWords[k++] = accBits ? (acc << (64 - accBits)) | (v >> accBits) : v;
++				acc = v & ((1ULL << accBits) - 1);
++				got += 64;
++				asciiStart += 64;
++				continue;
++			}
++			x = load64le(p);
++		}
++		lead = nondigit ? __builtin_ctzll(nondigit) >> 3 : 8;
++		take = lead < n - got ? lead : n - got;
++		if ( take > 0 ) {
++			b = digitByte(x) >> (8 - take);
++			if ( accBits + take < 64 ) {
++				acc = (acc << take) | b;
++				accBits += take;
++			}
++			else {
++				r = 64 - accBits;
++				epsilonWords[k++] = (acc << r) | (b >> (take - r));
++				accBits = take - r;
++				acc = b & ((1ULL << accBits) - 1);
++			}
++			got += take;
++			asciiStart += take;
++		}
++		if ( take == lead && lead < 8 )
++			asciiStart++;
++	}
++	if ( accBits > 0 )
++		epsilonWords[k] = acc << (64 - accBits);
++	return got;
++}
++
++
+ void
+ readBinaryDigitsInASCIIFormat(FILE *fp, char *streamFile)
+ {
+-	int		i, j, num_0s, num_1s, bitsRead, bit;
++	int		i, bitsRead;
+ 	
+-	if ( (epsilon = (BitSequence *) calloc(tp.n, sizeof(BitSequence))) == NULL ) {
++	if ( !allocateSequence() ||
++		 ((asciiBuffer == NULL) && ((asciiBuffer = (unsigned char *) malloc(ASCII_BUFFER + 8)) == NULL)) ) {
+ 		printf("BITSTREAM DEFINITION:  Insufficient memory available.\n");
+ 		printf("Statistical Testing Aborted!\n");
+ 		return;
+ 	}
++	asciiStart = asciiEnd = 0;
++	asciiAtEnd = 0;
+ 	printf("     Statistical Testing In Progress.........\n\n");   
+ 	for ( i=0; i<tp.numOfBitStreams; i++ ) {
+-		num_0s = 0;
+-		num_1s = 0;
+-		bitsRead = 0;
+-		for ( j=0; j<tp.n; j++ ) {
+-			if ( fscanf(fp, "%1d", &bit) == EOF ) {
+-				printf("ERROR:  Insufficient data in file %s.  %d bits were read.\n", streamFile, bitsRead);
+-				fclose(fp);
+-				free(epsilon);
+-				return;
+-			}
+-			else {
+-				bitsRead++;
+-				if ( bit == 0 ) 
+-					num_0s++;
+-				else 
+-					num_1s++;
+-				epsilon[j] = bit;
+-			}
++		bitsRead = readAsciiBits(fp, tp.n);
++		if ( bitsRead < tp.n ) {
++			printf("ERROR:  Insufficient data in file %s.  %d bits were read.\n", streamFile, bitsRead);
++			break;
+ 		}
+-		fprintf(freqfp, "\t\tBITSREAD = %d 0s = %d 1s = %d\n", bitsRead, num_0s, num_1s);
+-		nist_test_suite();
++		sequenceLoaded();
++		fprintf(freqfp, "\t\tBITSREAD = %d 0s = %d 1s = %d\n", tp.n, tp.n - onesCount, onesCount);
++		runTests();
+ 	}
+-	free(epsilon);
+ }
+ 
+ 
+ void
+ readHexDigitsInBinaryFormat(FILE *fp)
+ {
+-	int		i, done, num_0s, num_1s, bitsRead;
+-	BYTE	buffer[4];
++	int				i;
++	long			k, full = tp.n / 64;
++	size_t			streamBytes = ((size_t)tp.n + 31) / 32 * 4;
++	unsigned char	*buffer = NULL;
+ 	
+-	if ( (epsilon = (BitSequence *) calloc(tp.n,sizeof(BitSequence))) == NULL ) {
++	if ( !allocateSequence() ||
++		 ((buffer = (unsigned char *) calloc(streamBytes + 8, 1)) == NULL) ) {
+ 		printf("BITSTREAM DEFINITION:  Insufficient memory available.\n");
+ 		return;
+ 	}
+ 
+ 	printf("     Statistical Testing In Progress.........\n\n");   
+ 	for ( i=0; i<tp.numOfBitStreams; i++ ) {
+-		num_0s = 0;
+-		num_1s = 0;
+-		bitsRead = 0;
+-		done = 0;
+-		do {
+-			if ( fread(buffer, sizeof(unsigned char), 4, fp) != 4 ) {
+-				printf("READ ERROR:  Insufficient data in file.\n");
+-				free(epsilon);
+-				return;
+-			}
+-			done = convertToBits(buffer, 32, tp.n, &num_0s, &num_1s, &bitsRead);
+-		} while ( !done );
+-		fprintf(freqfp, "\t\tBITSREAD = %d 0s = %d 1s = %d\n", bitsRead, num_0s, num_1s);
+-		
+-		nist_test_suite();
+-		
++		if ( fread(buffer, 1, streamBytes, fp) != streamBytes ) {
++			printf("READ ERROR:  Insufficient data in file.\n");
++			break;
++		}
++		for ( k=0; k<full; k++ )
++			epsilonWords[k] = load64be(buffer + 8*k);
++		if ( tp.n % 64 )
++			epsilonWords[full] = load64be(buffer + 8*full);
++		sequenceLoaded();
++		fprintf(freqfp, "\t\tBITSREAD = %d 0s = %d 1s = %d\n", tp.n, tp.n - onesCount, onesCount);
++		runTests();
+ 	}
+-	free(epsilon);
++	free(buffer);
+ }
+ 
+ 
+@@ -460,8 +603,8 @@ invokeTestSuite(int option, char *streamFile)
+ }
+ 
+ 
+-void
+-nist_test_suite()
++static void
++runTests(void)
+ {
+ 	if ( (testVector[0] == 1) || (testVector[TEST_FREQUENCY] == 1) ) 
+ 		Frequency(tp.n);
+@@ -507,4 +650,219 @@ nist_test_suite()
+ 	
+ 	if ( (testVector[0] == 1) || (testVector[TEST_LINEARCOMPLEXITY] == 1) )
+ 		LinearComplexity(tp.linearComplexitySequenceLength, tp.n);
+-}
+\ No newline at end of file
++}
++
++
++/* Entry point for the built-in generators, which fill only epsilon */
++void
++nist_test_suite()
++{
++	long		i, k, words = ((long)tp.n + 63) / 64;
++	uint64_t	w;
++
++	if ( !allocateSequence() ) {
++		printf("BITSTREAM DEFINITION:  Insufficient memory available.\n");
++		return;
++	}
++	for ( k=0; k<words; k++ ) {
++		w = 0;
++		for ( i=64*k; (i<64*k+64) && (i<tp.n); i++ )
++			if ( epsilon[i] )
++				w |= 1ULL << (63 - (i - 64*k));
++		epsilonWords[k] = w;
++	}
++	sequenceLoaded();
++	runTests();
++}
++
++
++int
++sequenceOnes(void)
++{
++	return onesCount;
++}
++
++
++int
++popcountWords(const uint64_t *w, long count)
++{
++	long		i, chunk;
++	uint64_t	x, acc;
++	int			total = 0;
++
++	while ( count > 0 ) {
++		/* byte counters overflow after 31 words */
++		chunk = count < 31 ? count : 31;
++		acc = 0;
++		for ( i=0; i<chunk; i++ ) {
++			x = w[i];
++			x = x - ((x >> 1) & 0x5555555555555555ULL);
++			x = (x & 0x3333333333333333ULL) + ((x >> 2) & 0x3333333333333333ULL);
++			acc += (x + (x >> 4)) & 0x0F0F0F0F0F0F0F0FULL;
++		}
++		acc = (acc & 0x00FF00FF00FF00FFULL) + ((acc >> 8) & 0x00FF00FF00FF00FFULL);
++		total += (int)((acc * 0x0001000100010001ULL) >> 48);
++		w += chunk;
++		count -= chunk;
++	}
++	return total;
++}
++
++
++/* Ones among bits start .. start+len-1 of a packed array */
++int
++rangeOnes(const uint64_t *w, long start, long len)
++{
++	long	first, last, end = start + len;
++
++	if ( len <= 0 )
++		return 0;
++	first = start >> 6;
++	last = (end - 1) >> 6;
++	if ( first == last )
++		return popcount64((w[first] << (start & 63)) >> (64 - len));
++	return popcount64(w[first] << (start & 63)) + popcountWords(w + first + 1, last - first - 1) +
++		   popcount64(w[last] >> ((64 - (end & 63)) & 63));
++}
++
++
++#define SPAN	25		/* visits to the states -SPAN..SPAN are counted */
++
++/* A cycle ends: file its visits to -4..-1, 1..4 by count and start counting again */
++static void
++closeCycle(WalkSummary *ws, const int *visits, int *start)
++{
++	int		i, x, c;
++
++	for ( i=0; i<8; i++ ) {
++		x = i < 4 ? i-4 : i-3;
++		c = visits[SPAN+x] - start[i];
++		ws->cycles[c < 5 ? c : 5][i]++;
++		start[i] = visits[SPAN+x];
++	}
++}
++
++
++/* Steps taken one at a time, from the top bit of bits down */
++static void
++walkSteps(WalkSummary *ws, int *visits, int *start, int *S, int *sup, int *inf, uint64_t bits, int count)
++{
++	int		s = *S;
++
++	for ( ; count>0; count--, bits<<=1 ) {
++		s += (bits >> 63) ? 1 : -1;
++		*sup = s > *sup ? s : *sup;
++		*inf = s < *inf ? s : *inf;
++		if ( (s >= -SPAN) && (s <= SPAN) ) {
++			visits[SPAN+s]++;
++			if ( s == 0 )
++				closeCycle(ws, visits, start);
++		}
++	}
++	*S = s;
++}
++
++
++/* Shared by CumulativeSums, RandomExcursions and RandomExcursionsVariant; computed once per stream */
++const WalkSummary *
++walkSummary(void)
++{
++	static WalkSummary		ws;
++	static unsigned long	id = 0;
++	static signed char		sum8[256], max8[256], min8[256];
++	static unsigned char	hits8[256][17];		/* hits8[b][d]: steps of byte b that end d-8 above its start */
++	static int				ready = 0;
++	static int				*atWord = NULL;		/* S before each whole word */
++	static long				atWordSize = 0;
++	int						*grown;
++	uint64_t	x;
++	long		k, full = tp.n / 64;
++	int			S = 0, sup = 0, inf = 0, visits[2*SPAN+1], start[8];
++	int			i, j, b, d, t, hi, lo, ends;
++
++	if ( id == sequenceId )
++		return &ws;
++	if ( full + 1 > atWordSize ) {
++		if ( (grown = (int *)realloc(atWord, (full + 1) * sizeof(int))) == NULL ) {
++			printf("Partial sums:  Insufficient memory available.\n");
++			exit(-1);
++		}
++		atWord = grown;
++		atWordSize = full + 1;
++	}
++	if ( !ready ) {
++		memset(hits8, 0, sizeof(hits8));
++		for ( b=0; b<256; b++ ) {
++			t = 0;
++			hi = -8;
++			lo = 8;
++			for ( j=7; j>=0; j-- ) {
++				t += ((b >> j) & 1) ? 1 : -1;
++				hits8[b][t+8]++;
++				if ( t > hi )
++					hi = t;
++				if ( t < lo )
++					lo = t;
++			}
++			sum8[b] = t;
++			max8[b] = hi;
++			min8[b] = lo;
++		}
++		ready = 1;
++	}
++	memset(&ws, 0, sizeof(ws));
++	memset(visits, 0, sizeof(visits));
++	memset(start, 0, sizeof(start));
++
++	/* S at the word boundaries first; the extremes of those are bounds the words must beat */
++	for ( k=0; k<full; k++ ) {
++		atWord[k] = S;
++		S += 2*popcount64(epsilonWords[k]) - 64;
++		sup = S > sup ? S : sup;
++		inf = S < inf ? S : inf;
++	}
++	atWord[full] = S;
++
++	/*
++	 * Over 64 steps from atWord[k] to atWord[k+1] the walk stays within half the sum of the
++	 * two, plus or minus 32. Words that cannot pass the extremes found so far or come near
++	 * zero are skipped. Near zero a byte adds its visits from a table, unless it reaches zero
++	 * itself and so may end a cycle.
++	 */
++	for ( k=0; k<full; k++ ) {
++		S = atWord[k];
++		ends = S + atWord[k+1];
++		if ( ((ends > 82) || (ends < -82)) && (ends + 64 <= 2*sup) && (ends - 64 >= 2*inf) )
++			continue;
++		x = epsilonWords[k];
++		for ( j=56; j>=0; j-=8 ) {
++			b = (int)(x >> j) & 0xFF;
++			t = S + max8[b];
++			sup = t > sup ? t : sup;
++			t = S + min8[b];
++			inf = t < inf ? t : inf;
++			if ( (S >= -8) && (S <= 8) && hits8[b][8-S] )
++				walkSteps(&ws, visits, start, &S, &sup, &inf, (uint64_t)b << 56, 8);
++			else {
++				if ( (S >= -17) && (S <= 17) )
++					for ( d=0; d<17; d++ )
++						visits[SPAN+S-8+d] += hits8[b][d];
++				S += sum8[b];
++			}
++		}
++	}
++	S = atWord[full];
++	if ( tp.n % 64 )
++		walkSteps(&ws, visits, start, &S, &sup, &inf, epsilonWords[full], tp.n % 64);
++	if ( S != 0 )
++		closeCycle(&ws, visits, start);
++	ws.S = S;
++	ws.sup = sup;
++	ws.inf = inf;
++	ws.zeros = visits[SPAN];
++	for ( i=-9; i<=9; i++ )
++		ws.visits[i+9] = visits[SPAN+i];
++	id = sequenceId;
++
++	return &ws;
++}
