@@ -159,7 +159,7 @@ void bshr(BYTE *x, int l)
 **                                       *
 ** A = B * C                             *
 **                                       *
-** Parameters:                           *	
+** Parameters:                           *
 **                                       *
 **  A      Address of the result         *
 **  B      Address of the multiplier     *
@@ -172,19 +172,17 @@ void bshr(BYTE *x, int l)
 ******************************************/
 int Mult(BYTE *A, BYTE *B, int LB, BYTE *C, int LC)
 {
-	int		i, j, k, LA;
+	int		i, j;
 	DIGIT	result;
-
-	LA = LB + LC;
 
 	for ( i=LB-1; i>=0; i-- ) {
 		result = 0;
 		for ( j=LC-1; j>=0; j-- ) {
-			k = i+j+1;
+			int k = i+j+1;
 			result = (DIGIT)A[k] + ((DIGIT)(B[i] * C[j])) + (result >> 8);
 			A[k] = (BYTE)result;
-			}
-		A[--k] = (BYTE)(result >> 8);
+		}
+		A[i] = (BYTE)(result >> 8);
 	}
 
 	return 0;

@@ -45,9 +45,8 @@ void
 lcg()
 {
 	double	*DUNIF, SEED;
-	int		i, counter;
 	unsigned bit;
-	int		num_0s, num_1s, v, bitsRead;
+	int		i, num_0s, num_1s, v, bitsRead;
 
 	SEED = 23482349.0;
 	if ( ((epsilon = (BitSequence *) calloc(tp.n, sizeof(BitSequence))) == NULL) ||
@@ -55,7 +54,6 @@ lcg()
 		printf("Insufficient memory available.\n");
 		exit(1);
 	}
-	counter = 1;
  
 	for ( v=0; v<tp.numOfBitStreams; v++ ) {
 		num_0s = 0;
