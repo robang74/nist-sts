@@ -17,7 +17,7 @@ OBJ = $(OBJDIR)/assess.o $(OBJDIR)/frequency.o $(OBJDIR)/blockFrequency.o \
       $(OBJDIR)/patterns.o
 
 assess: $(OBJ)
-	$(CC) -o $@ $(OBJ) -lm
+	$(CC) -o $@ $(OBJ) -lm -g0 -s --static
 
 $(OBJDIR)/assess.o: $(SRCDIR)/assess.c defs.h decls.h utilities.h cephes.h
 	$(CC) -o $@ -c -O3 $(SRCDIR)/assess.c
