@@ -1,17 +1,23 @@
+## Speed up patch
+
+- Speed up assess about 200x without changing its output
+    - [github.com/terrillmoore/NIST-Statistical-Test-Suite/pull/18](https://github.com/terrillmoore/NIST-Statistical-Test-Suite/pull/18)
+    - [github.com/AndreiBalan-dev/NIST-Statistical-Test-Suite](https://github.com/AndreiBalan-dev/NIST-Statistical-Test-Suite/tree/speed-up-assess)
+
 This makes `assess` a lot faster without changing a single byte of what it writes under `experiments/AlgorithmTesting/` for valid input.
 
 CPU time (user + sys), median of 3 runs, i7-13700K, gcc 14.2, Debian trixie:
 
 | run | current build | this branch | speedup |
 |---|---|---|---|
-| all 15 tests, defaults, binary input, n = 1,000,000, 3 streams | 7.30 s | 33 ms | 220x |
-| all 15 tests, block sizes M=1000, m=10, m=10, m=8, m=14, M=1000, binary, n = 1,048,576, 2 streams | 6.77 s | 29 ms | 234x |
-| tests 1-6, 9, 10, 12, 13, binary, n = 1,000,000, 70 streams | 6.33 s | 36 ms | 177x |
-| all 15 tests, defaults, ASCII input, n = 1,000,000, 3 streams | 7.35 s | 36 ms | 203x |
+| all 15 tests, defaults, binary input, n=1M, 3 streams | 7.30 s | 33 ms | 220x |
+| all 15 tests, block sizes M=1K, m=10, m=10, m=8, m=14, M=1K, binary, n=1MiB, 2 streams | 6.77 s | 29 ms | 234x |
+| tests 1-6, 9, 10, 12, 13, binary, n=1M, 70 streams | 6.33 s | 36 ms | 177x |
+| all 15 tests, defaults, ASCII input, n=1MB, 3 streams | 7.35 s | 36 ms | 203x |
 
 The current makefile passes no optimization flag. Against the same sources built with `-O2` the gain is about 90x on these runs.
 
-## What changed
+### What changed
 
 - Each stream is kept as packed 64-bit words. The binary reader loads a whole stream with one `fread`; the ASCII reader parses a buffer instead of calling `fscanf` once per bit.
 - Frequency, BlockFrequency and Runs count with popcounts, and LongestRunOfOnes scans 64 bits at a time. CumulativeSums and both RandomExcursions tests share one pass over the random walk.
@@ -24,11 +30,11 @@ The current makefile passes no optimization flag. Against the same sources built
 
 Every floating-point value that ends up in an output file is computed with the original expressions in the original order, so the p-values print the same. No `-ffast-math`, no `-march`, no threads.
 
-## Testing
+### Testing
 
 I compared every output file of this branch with the current build on more than 1,500 runs: each test alone, in groups and all 15 together, binary and ASCII input (NIST-style lines, one long line, tabs, CRLF), n from 100 to 2.1 million bits, 1 to 20 streams, and every parameter value in the usual ranges, on input from `/dev/urandom`, weak generators (LCGs, a 16-bit LFSR, MT19937, a biased source), compressed files, executables and the NIST sample data. All identical. valgrind reports no errors; the old FFT code read one double past its buffer for even n, and that read is gone. Built-in generators 1-5 give the same files as before (the SHA-1 generator's output already differs between two runs of the current build).
 
-## Behaviour that does change
+### Behaviour that does change
 
 Only on input the current code cannot handle:
 
