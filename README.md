@@ -1,4 +1,8 @@
-# The NIST Statistical Test Suite
+## The NIST Statistical Test Suite
+
+> [!NOTE]
+>
+> The `uchaosys` branch integrates the 200x speed-up [patch](speed-up-assess.patch), please read [here](speed-up-assess.md) about it.
 
 This repository contains the code for testing random number generators published by the US National Institute of Science and Technology (NIST). The code was created to accompany NIST SP-800-22 R1a, a copy of which can be found in this repository as [`nistspecialpublication800-22r1a.pdf`][1] (ref \[1]).
 
