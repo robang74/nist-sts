@@ -4,7 +4,7 @@
 >
 > The `uchaosys` branch integrates the 200x speed-up [patch](speed-up-assess.patch), read [here](speed-up-assess.md) about it. Moreover, this [fix](https://github.com/robang74/nist-sts/commit/3df530304e5546469ac37c7a261a0cce07cf455a) about default OT(`m=9, M=1032`) uses the reference probabilities initialized in `pi[]`, as per NIST documentation, instead the recalculated ones.
 
-This repository contains the code for testing random number generators published by the US National Institute of Science and Technology (NIST). The code was created to accompany NIST SP-800-22 R1a, a copy of which can be found in this repository as [`nistspecialpublication800-22r1a.pdf`](assets/nistspecialpublication800-22r1a.pdf) primary reference.
+This repository contains the code for testing random number generators published by the US National Institute of Science and Technology (NIST). The code was created to accompany NIST SP-800-22 R1a, a copy of which can be found in this repository as [`nistspecialpublication800-22r1a.pdf`](assets/nist-special-publication-800-22-r1a.pdf) primary reference.
 
 Given that this is rather useful code, and that it was unavailable in January 2019 due to the US government shutdown, I thought it would be useful to publish this for reference. (Call to action for civic hackers: we need a curated site that links to this kind of material.)
 
