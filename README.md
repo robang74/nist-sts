@@ -2,7 +2,19 @@
 
 > [!NOTE]
 >
-> The `uchaosys` branch integrates the 200x speed-up [patch](speed-up-assess.patch), read [here](speed-up-assess.md) about it. Moreover, this [fix](https://github.com/robang74/nist-sts/commit/3df530304e5546469ac37c7a261a0cce07cf455a) about default OT(`m=9, M=1032`) uses the reference probabilities initialized in `pi[]`, as per NIST documentation, instead the recalculated ones.
+> The `uchaosys` branch integrates the Andrei Balan's 200x speed-up [patch](speed-up-assess.patch), read [here](speed-up-assess.md) about it, and the second [round](https://github.com/AndreiBalan-dev/NIST-Statistical-Test-Suite/commit/3bc7e02b2192158fefc3b521e6d280203cc8d62b) of changes mainly for better commenting the code.
+>
+> Moreover, includes this [fix](https://github.com/robang74/nist-sts/commit/3df530304e5546469ac37c7a261a0cce07cf455a) about default OT(`m=9, M=1032`) uses the reference probabilities initialized in `pi[]`, as per NIST documentation, instead the recalculated ones.
+
+Please note the additional scripts in the top level folder, and in particular `runpall.sh` which parallelise the test suite and aggregates the reports:
+
+- **Usage**: `bash runpall.sh datafile.bin`
+
+The simplicity of this command-line call relies on the changes introduced in the original `assess` binary to properly relate with scripts under POSIX compliance and the auto-tuning of some parameters on the behalf of the suggestions by NIST certification procedure manual.
+
+---
+
+## Introduction
 
 This repository contains the code for testing random number generators published by the US National Institute of Science and Technology (NIST). The code was created to accompany NIST SP-800-22 R1a, a copy of which can be found in this repository as [`nist-special-publication-800-22r1a.pdf`](assets/nist-special-publication-800-22-r1a.pdf) primary reference.
 
