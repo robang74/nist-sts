@@ -18,6 +18,11 @@ OBJ = $(OBJDIR)/assess.o $(OBJDIR)/frequency.o $(OBJDIR)/blockFrequency.o \
 
 assess: $(OBJ)
 	$(CC) -o $@ $(OBJ) -lm -g0 -s --static
+	cp -f $@ ../$@-$$(head -c4 ../engine.txt)
+
+../engine.txt:
+	@echo "WARNING: engine.txt file is missing, replaced with 'none'"
+	@echo none >$@
 
 $(OBJDIR)/assess.o: $(SRCDIR)/assess.c defs.h decls.h utilities.h cephes.h
 	$(CC) -o $@ -c -O3 $(SRCDIR)/assess.c
