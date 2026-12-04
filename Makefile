@@ -23,7 +23,6 @@ all: sts/assess
 
 sts/assess: | $(DATASET)
 	make -C sts -j$(shell nproc)
-	du -k $@
 
 $(DATASET):
 	sh setup.sh

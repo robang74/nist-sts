@@ -16,9 +16,15 @@ OBJ = $(OBJDIR)/assess.o $(OBJDIR)/frequency.o $(OBJDIR)/blockFrequency.o \
       $(OBJDIR)/utilities.o $(OBJDIR)/generators.o $(OBJDIR)/genutils.o \
       $(OBJDIR)/patterns.o
 
+DEST := $(shell head -c4 ../engine.txt)
+
 assess: $(OBJ)
-	$(CC) -o $@ $(OBJ) -lm -g0 -s --static
-	cp -f $@ ../$@-$$(head -c4 ../engine.txt)
+	$(CC) -o $@ $(OBJ) -lm -g0 -s --static -no-pie -Wl,--build-id=none
+	@echo
+	@cp -f $@ ../$@-$(DEST)
+	@echo "sha1sum fingerprint and size in KB:"
+	sha1sum ../$@-$(DEST) && du -k ../$@-$(DEST)
+	@echo
 
 ../engine.txt:
 	@echo "WARNING: engine.txt file is missing, replaced with 'none'"
