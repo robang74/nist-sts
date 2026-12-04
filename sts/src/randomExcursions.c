@@ -58,8 +58,15 @@ RandomExcursions(int n)
 		for ( i=0; i<8; i++ ) {
 			x = stateX[i];
 			sum = 0.;
-			for ( k=0; k<6; k++ )
+			for ( k=0; k<6; k++ ) {
+#if 0  /* RAF: old compilers and libs better fits into NIST's original code? */
 				sum += pow(nu[k][i] - J*pi[(int)fabs(x)][k], 2) / (J*pi[(int)fabs(x)][k]);
+#else  /* Anyway, if this code should be chaned then stripping function calls */
+				double expected = J * pi[(x<0?-x:x)][k];
+				double diff = nu[k][i] - expected;
+				sum += (diff * diff) / expected;
+#endif
+			}
 			p_value = cephes_igamc(2.5, sum/2.0);
 			
 			if ( isNegative(p_value) || isGreaterThanOne(p_value) )
