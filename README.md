@@ -12,7 +12,11 @@ Please note the additional scripts in the top level folder, and in particular `r
 
 The simplicity of this command-line call relies on the changes introduced in the original `assess` binary to properly relate with scripts under POSIX compliance and the auto-tuning of some parameters on the behalf of the suggestions by NIST certification procedure manual.
 
----
+- [nist-sts-fast.uzp](https://raw.githubusercontent.com/robang74/working-in-progress/refs/heads/main/uchaosys.qemu/nist-sts-fast.uzp) a static linked self-extracting executable made from tag [built](https://github.com/robang74/nist-sts/releases/tag/built)
+
+The self-extracting binary requries `gzip` or `gunzip` in `PATH`, while [sha1sum.txt](https://github.com/robang74/working-in-progress/blob/main/uchaosys.qemu/sha1sum.txt) contains its fingerprint, currently `0e44a4e28f7851adb6809c83a38b6b689179e52c` which contains almost all the changes and all those are relevant (compared to 2026-12-04's `HEAD`).
+
+<br>
 
 ## Introduction
 
