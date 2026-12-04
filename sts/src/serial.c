@@ -49,8 +49,9 @@ Serial(int m, int n)
 }
 
 /*
- * The counts of the m-bit patterns are those of the (m+1)-bit patterns summed over the last
- * bit, so after the first call the next shorter length needs no pass over the stream.
+ * The count of an m-bit value v is the sum of the counts of the (m+1)-bit values 2v and
+ * 2v+1, the patterns that extend it by one more stream bit, so after the first call the next
+ * shorter length needs no pass over the stream.
  * The squares are exact integers: while their total stays below 2^53 every partial sum of
  * the original double loop is exact too, so the integer total converted once is that sum.
  */

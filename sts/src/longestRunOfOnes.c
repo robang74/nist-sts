@@ -11,7 +11,9 @@
                       L O N G E S T  R U N S  T E S T
  * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * */
 
-/* Positions in x where length ones begin, the run running toward the low bits */
+/* Returns a mask with bit p set when bits p, p-1, ..., p-length+1 of x are all ones, that is,
+   where length ones start and extend toward the less significant bits (p may lie inside a
+   longer run) */
 static inline uint64_t
 runStarts(uint64_t x, int length)
 {
@@ -49,8 +51,12 @@ longestInWord(uint64_t x)
 }
 
 /*
- * Longest run of ones among bits start .. start+len-1. Runs shorter than least are only
- * known to be shorter, and the scan stops once a run longer than most has been seen.
+ * Longest run of ones among stream bits start .. start+len-1. least and most are the bounds
+ * of the outer histogram classes (V[0] and V[K] in LongestRunOfOnes()): all lengths below
+ * least count as least, and all lengths above most count as most, so the exact length only
+ * matters in between. A result below least therefore only says that no run reaches least:
+ * a run that lies inside one 64-bit window can go unmeasured, but only when that window
+ * holds no run of least ones. The scan stops once a run longer than most has been seen.
  */
 static int
 longestRun(long start, int len, int least, int most)

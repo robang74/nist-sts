@@ -353,7 +353,7 @@ int DivMod(BYTE *x, int lenx, BYTE *n, int lenn, BYTE *quot, BYTE *rem)
 			break;
 		tx++;
 	}
-	if ( !lgth_x )
+	if ( lgth_x <= 0 )
 		return 0;
 
 	if ( lgth_x < lgth_n )

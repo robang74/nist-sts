@@ -13,13 +13,21 @@
 /*
  * The templates of a length are read from their file once and kept for later streams; the
  * reads are the original's (fscanf per bit, fseek past SKIP-1 lines), so the same templates
- * are used. A template that cannot overlap itself is never skipped by the greedy scan, so its
- * count in a block is the number of windows equal to it, and one histogram of the m-bit
- * windows serves all such templates. Any other template takes the greedy scan.
+ * are used.
+ *
+ * The original counts the matches of a template with a greedy scan: after a match it jumps
+ * m bits ahead. A template that cannot overlap itself (no non-empty proper prefix of it
+ * equals its suffix of the same length) cannot match anywhere inside the bits that the jump
+ * skips, so the jump loses nothing, and its count in a block is the number of windows that
+ * equal it. When 1 <= m <= 20 and every template of the length is like that and holds only
+ * 0s and 1s, one histogram of m-bit windows gives all the counts. It is cleared once per
+ * stream and each block is added to it in turn, so a template's count in block i is its
+ * histogram entry after block i minus its counts in blocks 0 .. i-1. Otherwise every
+ * template of the length takes the original greedy scan.
  */
 static int			loadedLength = -1, loadedCount, histogramOnly;
 static BitSequence	*loaded = NULL;			/* loadedCount templates of loadedLength values */
-static unsigned int	*loadedValue = NULL;	/* each template as an m-bit number, first bit on top */
+static unsigned int	*loadedValue = NULL;	/* each template as an m-bit number, first bit most significant */
 static char			*labels = NULL;			/* each template as printed, then a space */
 static int			*labelStart = NULL;
 
@@ -67,7 +75,10 @@ loadTemplates(int m, const char *directory)
 		labelStart[jj] = used;
 		value = 0;
 		for ( k=0; k<m; k++ ) {
-			fscanf(fp, "%d", &bit);
+			if ( fscanf(fp, "%d", &bit) != 1 ) {	/* the file is too short */
+				fclose(fp);
+				return 0;
+			}
 			loaded[jj*m+k] = bit;
 			used += sprintf(labels + used, "%d", loaded[jj*m+k]);
 			if ( loaded[jj*m+k] > 1 )

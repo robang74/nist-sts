@@ -10,16 +10,23 @@
                               R U N S  T E S T 
  * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * */
 
-/* Number of k in 1..n-1 with epsilon[k] != epsilon[k-1] */
+/* Number of k in 1..n-1 where stream bit k differs from stream bit k-1 */
 static long
 transitions(int n)
 {
 	const uint64_t	*w = epsilonWords;
 	long			k, words = ((long)n + 63) / 64, count = 0;
 
-	/* bit i of x ^ (x shifted by one) compares bits i and i+1; past bit n-1 the words are zero */
+	/*
+	 * Each word is XORed with itself shifted left by one, with the first bit of the next word
+	 * shifted into the least significant bit, so each set bit marks a stream bit that differs
+	 * from the stream bit after it. After stream bit n-1 the words hold zero padding (see
+	 * externs.h), so comparisons inside the padding add nothing.
+	 */
 	for ( k=0; k<words; k++ )
 		count += popcount64(w[k] ^ ((w[k] << 1) | (w[k+1] >> 63)));
+	/* Comparing stream bit n-1 with the zero padding after it counts one extra transition
+	   when bit n-1 is 1; subtract it. */
 	return count - (long)((w[(n-1) >> 6] >> (63 - (n-1) % 64)) & 1);
 }
 

@@ -5,18 +5,52 @@ Looks like the user-level routines are:
 Real FFT
 
 void __ogg_fdrffti(int n, double *wsave, int *ifac)
-double *__ogg_fdrfftfbits(int n, const uint64_t *bits, double *r, double *wsave, int *ifac)
+void __ogg_fdrfftf(int n, double *r, double *wsave, int *ifac)
+void __ogg_fdrfftb(int n, double *r, double *wsave, int *ifac)
 
 __ogg_fdrffti == initialization
-__ogg_fdrfftfbits == forward transform of the +1/-1 values of packed bits
+__ogg_fdrfftf == forward transform
+__ogg_fdrfftb == backward transform
 
 Parameters are
 n == length of sequence
-bits == sequence to be transformed (input)
-r == work array of length n (allocated by caller)
+r == sequence to be transformed (input)
+== transformed sequence (output)
 wsave == work array of length 2n (allocated by caller)
-returned == r or wsave, whichever holds the transformed sequence (output)
 ifac == work array of length 15 (allocated by caller)
+
+Cosine quarter-wave FFT
+
+void __ogg_fdcosqi(int n, double *wsave, int *ifac)
+void __ogg_fdcosqf(int n, double *x, double *wsave, int *ifac)
+void __ogg_fdcosqb(int n, double *x, double *wsave, int *ifac)
+*/
+
+/* Changes for assess-fast:
+
+The test suite only uses the forward real transform. This file keeps
+__ogg_fdrffti(), dradf2(), dradf4() and dradfg() as they were (drfti1()
+only gains the copying described in it), and replaces __ogg_fdrfftf() and
+its driver drftf1() with
+
+double *__ogg_fdrfftfbits(int n, const uint64_t *bits, double *c, double *wsave, int *ifac)
+
+which transforms the n values 2*b-1 of the stream bits b packed in bits
+(laid out like epsilonWords, see externs.h). c and wsave are the arrays
+__ogg_fdrfftf() took (c, called r above, of length n; wsave of length 2n
+and set up by __ogg_fdrffti()); the result is left in c or in
+wsave[0..n-1], and the function returns whichever of the two holds it.
+The backward and cosine transforms, which the NIST file already left out
+with #ifdef, are gone.
+
+Every output element is computed with the same operations, in the same
+order, as in __ogg_fdrfftf(), so the result is bit-identical. The changes
+are in how the work is grouped. dradf5() does a radix-5 pass with odd ido
+in one sweep, where dradfg() makes several. When n = 4^a 5^b with a >= 1
+and a + b >= 2 (see pairedPasses()), every pass but the last works on two
+groups at a time (firstPassBits(), dradf4p(), dradf5p()), and dradf4last()
+does the last one. drfti1() also copies twiddle factors that it would
+otherwise compute again.
 */
 
 /********************************************************************
@@ -106,10 +140,19 @@ L107:
 		return;
 	
 	/*
-	 * With ld = 2^e o, o odd, (double)ld*argh is exactly 2^e times (double)o*argh, so
-	 * fi*argld rounds the same product as f0*argld0 for ld0 = 2^e0 o and f0 = fi 2^(e-e0).
-	 * When ld0 is a row of the first factor (l1 = 1, ld0 < ifac[2]) and f0 is in its range,
-	 * the entry is copied from that row once the row is filled.
+	 * Filling the twiddle table takes one cos() and one sin() per entry. Many entries equal
+	 * an entry already computed for the first factor, so those are copied instead of
+	 * recomputed. Entry fi of row ld is the cos() and sin() of fi*argld, where
+	 * argld = (double)ld*argh. Write ld = 2^e o with o odd. Scaling by a power of two is
+	 * exact, so (double)ld*argh is exactly 2^e times (double)o*argh, and fi*argld rounds
+	 * the same real product as f0*argld0 for ld0 = 2^e0 o and f0 = fi 2^(e-e0). Both give
+	 * the same double, so cos() and sin() return the same values.
+	 *
+	 * The first factor (k1 = 0, l1 = 1) has the rows ld0 = 1 .. ifac[2]-1, and row ld0
+	 * holds the entries f0 = 1 .. (ido0-1)/2, entry f0 at wa[(ld0-1)*ido0 + 2*(f0-1)]
+	 * (wa is wsave+n). For each row ld the loop picks the largest e0 for which ld0 is a row
+	 * of the first factor (an earlier row, while the first factor itself is being filled),
+	 * and copies entry f0 from it when that row has it.
 	 */
 	ido0 = n/ifac[2];
 	for ( k1=0; k1<nfm1; k1++ ) {
@@ -1022,7 +1065,7 @@ STIN int pairedPasses(int *ifac)
 }
 
 /* The first of the paired passes (ido = 1), its +1/-1 inputs read from the bits: the pair in
-   row j of group q holds bits 2q+l1*j and 2q+1+l1*j */
+   row j of group q holds stream bits 2q+l1*j and 2q+1+l1*j */
 STIN void firstPassBits(int ip, int l1, const uint64_t *bits, pair *ch, double *rot)
 {
 	static const pair	pm[4] = { { -1.0, -1.0 }, { -1.0, 1.0 }, { 1.0, -1.0 }, { 1.0, 1.0 } };
@@ -1069,11 +1112,11 @@ STIN void firstPassBits(int ip, int l1, const uint64_t *bits, pair *ch, double *
 }
 
 /*
- * The forward transform of the n values 2*bit-1 of the packed bits (bit i is bit 63-i%64 of
- * word i/64), with the arithmetic of __ogg_fdrfftf. c and wsave are the work arrays of
- * __ogg_fdrfftf; the result is left in c or in wsave[0..n-1], and that one is returned.
- * in holds the data before each pass; a pass writes out, except dradfg with ido > 1, which
- * works in place with out as scratch.
+ * The forward transform of the n values 2*bit-1 of the packed bits (laid out like
+ * epsilonWords, see externs.h), with the arithmetic of __ogg_fdrfftf. c and wsave are the
+ * work arrays of __ogg_fdrfftf; the result is left in c or in wsave[0..n-1], and that one
+ * is returned. in holds the data before each pass; a pass writes out, except dradfg with
+ * ido > 1, which works in place with out as scratch.
  */
 double *__ogg_fdrfftfbits(int n, const uint64_t *bits, double *c, double *wsave, int *ifac)
 {

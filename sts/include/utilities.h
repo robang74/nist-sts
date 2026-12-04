@@ -18,15 +18,18 @@ int		convertToBits(BYTE *x, int xBitLength, int bitsNeeded, int *num_0s, int *nu
 void	openOutputStreams(int option);
 void	invokeTestSuite(int option, char *streamFile);
 void	nist_test_suite();
+int		streamsTested(void);
 
 /* Partial sums S_k of the +1/-1 walk over the current stream, k = 1..n */
 typedef struct _walkSummary {
 	int		S;					/* S_n */
 	int		sup, inf;			/* max and min of 0 and all S_k */
 	int		zeros;				/* number of k with S_k = 0 */
-	int		visits[19];			/* visits[x+9]: number of k with S_k = x */
-	int		cycles[6][8];		/* cycles[j][i]: cycles (runs between zeros) with j visits */
-								/* (5: five or more) to state i of -4..-1, 1..4 */
+	int		visits[19];			/* visits[x+9]: number of k with S_k = x, x = -9..9 */
+	int		cycles[6][8];		/* cycles[j][i]: number of cycles (stretches between zeros) */
+								/* that visit state x j times, where i = 0..7 stands for */
+								/* x = -4..-1, 1..4 (see closeCycle()) and j = 5 counts */
+								/* five or more visits */
 } WalkSummary;
 
 int		sequenceOnes(void);
@@ -45,7 +48,8 @@ popcount64(uint64_t x)
 	return (int)((x * 0x0101010101010101ULL) >> 56);
 }
 
-/* The 64 bits of a packed stream that start at bit pos, the first one on top */
+/* The 64 bits of a packed stream that start at stream bit pos, with bit pos in the most
+   significant bit. Reads w[pos / 64] and the word after it. */
 static inline uint64_t
 bitWindow(const uint64_t *w, long pos)
 {

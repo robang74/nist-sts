@@ -31,7 +31,8 @@ reserveLog2Gap(long size)
 	return 1;
 }
 
-/* Reads the stream L bits at a time; bits holds the unread part of the current word, on top */
+/* Reads the stream L bits at a time; bits holds the avail unread bits of the current word,
+   shifted so that the next one is the most significant bit of bits */
 typedef struct {
 	const uint64_t	*next;
 	uint64_t		bits;

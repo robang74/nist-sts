@@ -13,8 +13,9 @@
 #define TERMS	(1 << 14)
 
 /*
- * One pass counts the cyclic (m+1)-bit patterns; the m-bit counts are their sums over the
- * last bit. The terms P*log(P/n) of the sums are memoized per count P for the current n,
+ * One pass counts the cyclic (m+1)-bit patterns. The count of an m-bit value v is the sum
+ * of the counts of the (m+1)-bit values 2v and 2v+1, the patterns that extend it by one more
+ * stream bit. The terms P*log(P/n) of the sums are memoized per count P for the current n,
  * and added in the original order.
  */
 void

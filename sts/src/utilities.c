@@ -272,7 +272,7 @@ fileBasedBitStreams(char *streamFile)
 static int
 allocateSequence(void)
 {
-	long	words = ((long)tp.n + 63) / 64 + 2;
+	long	words = ((long)tp.n + 63) / 64 + 1;
 
 	if ( words > wordsAllocated ) {
 		free(epsilonWords);
@@ -295,9 +295,16 @@ sequenceLoaded(void)
 	if ( tp.n % 64 )
 		epsilonWords[full] &= ~0ULL << (64 - tp.n % 64);
 	epsilonWords[words] = 0;
-	epsilonWords[words+1] = 0;
 	onesCount = popcountWords(epsilonWords, words);
 	sequenceId++;
+}
+
+
+/* The number of streams tested so far: sequenceLoaded() counts them in sequenceId */
+int
+streamsTested(void)
+{
+	return (int)sequenceId;
 }
 
 
@@ -333,7 +340,8 @@ fillAsciiBuffer(FILE *fp)
 }
 
 
-/* The top bit of each byte of the eight characters in x that is not a 0 or a 1 */
+/* Returns a mask with bit 7 of byte j set when byte j of x is neither '0' nor '1' (bytes in
+   memory order, since x comes from load64le()) */
 static inline uint64_t
 nonDigits(uint64_t x)
 {
@@ -343,7 +351,8 @@ nonDigits(uint64_t x)
 }
 
 
-/* The low bits of the eight characters in x as one byte, the first character on top */
+/* Bit 0 of each of the eight bytes of x, gathered into one byte: byte 0 (the first
+   character, since x comes from load64le()) goes to the most significant bit */
 static inline uint64_t
 digitByte(uint64_t x)
 {
@@ -351,7 +360,8 @@ digitByte(uint64_t x)
 }
 
 
-/* Reads the next n digits into epsilonWords, skipping whitespace; returns the count read */
+/* Reads the next n digits into epsilonWords, skipping every character other than '0' and
+   '1'; returns the count read */
 static int
 readAsciiBits(FILE *fp, int n)
 {
@@ -709,7 +719,7 @@ popcountWords(const uint64_t *w, long count)
 }
 
 
-/* Ones among bits start .. start+len-1 of a packed array */
+/* Ones at bit positions start .. start+len-1 of w, which is packed like epsilonWords */
 int
 rangeOnes(const uint64_t *w, long start, long len)
 {
@@ -726,9 +736,23 @@ rangeOnes(const uint64_t *w, long start, long len)
 }
 
 
-#define SPAN	25		/* visits to the states -SPAN..SPAN are counted */
+/*
+ * visits[] has a slot for each state -SPAN..SPAN, but only the counts for -9..9 are
+ * complete, and only those reach the output. walkSummary() adds a byte's visits from a
+ * table when the byte starts in -17..17, and those reach up to 8 states further out, so
+ * the array has to cover -25..25.
+ */
+#define SPAN		25
 
-/* A cycle ends: file its visits to -4..-1, 1..4 by count and start counting again */
+/* A word whose two end heights sum to more than FAR_ENDS, or to less than -FAR_ENDS,
+   stays outside -9..9 for all of its steps; see walkSummary() */
+#define FAR_ENDS	(2*(9 + 32))
+
+/*
+ * A cycle has ended: for each state x = -4..-1, 1..4 (index i = 0..7), count how many
+ * times the cycle visited it, add one to cycles[that count][i] (five or more visits go to
+ * cycles[5][i]), and restart the per-cycle counts.
+ */
 static void
 closeCycle(WalkSummary *ws, const int *visits, int *start)
 {
@@ -743,7 +767,7 @@ closeCycle(WalkSummary *ws, const int *visits, int *start)
 }
 
 
-/* Steps taken one at a time, from the top bit of bits down */
+/* Takes count steps one at a time, the first one from the most significant bit of bits */
 static void
 walkSteps(WalkSummary *ws, int *visits, int *start, int *S, int *sup, int *inf, uint64_t bits, int count)
 {
@@ -770,7 +794,9 @@ walkSummary(void)
 	static WalkSummary		ws;
 	static unsigned long	id = 0;
 	static signed char		sum8[256], max8[256], min8[256];
-	static unsigned char	hits8[256][17];		/* hits8[b][d]: steps of byte b that end d-8 above its start */
+	/* hits8[b][d]: how many of the 8 steps of byte b end at height d - 8, measured from
+	   the walk's height at the start of the byte */
+	static unsigned char	hits8[256][17];
 	static int				ready = 0;
 	static int				*atWord = NULL;		/* S before each whole word */
 	static long				atWordSize = 0;
@@ -824,15 +850,22 @@ walkSummary(void)
 	atWord[full] = S;
 
 	/*
-	 * Over 64 steps from atWord[k] to atWord[k+1] the walk stays within half the sum of the
-	 * two, plus or minus 32. Words that cannot pass the extremes found so far or come near
-	 * zero are skipped. Near zero a byte adds its visits from a table, unless it reaches zero
-	 * itself and so may end a cycle.
+	 * Over the 64 steps from atWord[k] to atWord[k+1] the walk stays within
+	 * (atWord[k] + atWord[k+1]) / 2 +/- 32: after t steps it is at most t away from
+	 * atWord[k] and at most 64 - t away from atWord[k+1]. A word is skipped when that range
+	 * can neither pass the extremes found so far nor reach -9..9, the only states whose
+	 * visits reach the output. The range lies above 9 when the two ends sum to more than
+	 * FAR_ENDS = 2*(9 + 32), and below -9 when they sum to less than -FAR_ENDS.
+	 *
+	 * The other words go byte by byte. A byte that starts in -8..8 and reaches zero on one
+	 * of its steps may end a cycle, so its steps are taken one at a time. Any other byte
+	 * adds its visits from hits8, or nothing when it starts more than 17 = 9 + 8 away from
+	 * zero, since it cannot reach -9..9 then.
 	 */
 	for ( k=0; k<full; k++ ) {
 		S = atWord[k];
 		ends = S + atWord[k+1];
-		if ( ((ends > 82) || (ends < -82)) && (ends + 64 <= 2*sup) && (ends - 64 >= 2*inf) )
+		if ( ((ends > FAR_ENDS) || (ends < -FAR_ENDS)) && (ends + 64 <= 2*sup) && (ends - 64 >= 2*inf) )
 			continue;
 		x = epsilonWords[k];
 		for ( j=56; j>=0; j-=8 ) {

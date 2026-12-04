@@ -7,18 +7,22 @@
 #include "../include/cephes.h"  
 
 /*
- * Berlekamp-Massey runs on 64 blocks at once. Word i of an array holds coefficient (or bit) i
- * of all 64 blocks, block g+r in bit 63-r. Each step updates every block with the same word
+ * Berlekamp-Massey runs on up to 64 blocks at once. Every word holds one bit per block:
+ * block first+r is the bit of weight 2^(63-r). C[i] and D[i] hold coefficient i of each
+ * block's C and D, plane[k] holds bit k of each block's N - 2L, and R holds the blocks' bits
+ * in reverse order (see groupComplexity()). Each step updates every block with the same word
  * operations; per block it is the original algorithm:
  *   d = s[N] + sum_{i=1..L} C[i] s[N-i];  if d: C += x^(N-m) B, and if L <= N/2 then
  *   L = N+1-L, m = N, B = old C.
  * Two facts make that possible. deg C <= L at every step, so summing over all i gives the
  * same d. And with D = x^(N-m) B kept instead of B, every block shifts D by one each step:
- * D' = x (switch ? old C : D). The arrays never go past M+1 coefficients, so the original
- * code's arrays of M entries lose nothing that a later step reads.
+ * D' = x (sw ? old C : D), where sw is set for the blocks with d = 1 and L <= N/2, the
+ * ones that take the L = N+1-L branch. The arrays never go past M+1 coefficients, so the
+ * original code's arrays of M entries lose nothing that a later step reads.
  */
 
-/* Element (r, c) of a 64 x 64 bit matrix is bit 63-c of a[r]; it moves to bit 63-r of a[c] */
+/* Transposes a 64 x 64 bit matrix: element (r, c) is the bit of weight 2^(63-c) in a[r],
+   and it moves to the bit of weight 2^(63-r) in a[c] */
 static void
 transpose64(uint64_t *a)
 {
@@ -48,8 +52,8 @@ groupComplexity(int M, long first, int count, int *L, uint64_t *R, uint64_t *res
 	np = 2;
 	while ( ((1LL << (np-1)) - 1) < M )
 		np++;
-	/* R[M-1-t] = bit t of every block, so the window s[N-i], i = 0, 1, ... runs forward.
-	   Unused lanes repeat the first block. */
+	/* R[M-1-t] holds bit t of every block (bit 0 is the first bit of a block), so the window
+	   s[N-i], i = 0, 1, ... runs forward through R. Lanes r >= count repeat block first. */
 	for ( t0=0; t0<M; t0+=64 ) {
 		for ( r=0; r<64; r++ )
 			a[r] = bitWindow(epsilonWords, (first + (r < count ? r : 0))*M + t0);
@@ -66,7 +70,12 @@ groupComplexity(int M, long first, int count, int *L, uint64_t *R, uint64_t *res
 	hi = 1;
 	d = R[M-1];
 	for ( N_=0; N_<M; N_++ ) {
-		/* plane[] holds N - 2L per block in two's complement; the top plane is its sign */
+		/*
+		 * plane[k] holds bit k of N - 2L (two's complement) for all 64 blocks, one block per
+		 * bit; plane[np-1] is the sign bit, so it marks the blocks where N < 2L. Each step adds
+		 * one to N - 2L, except in the sw blocks, where L = N+1-L turns it into
+		 * -(N - 2L) - 1, its bitwise complement.
+		 */
 		sw = d & ~plane[np-1];
 		Rn = R + (M - 2 - N_);
 		dn = 0;

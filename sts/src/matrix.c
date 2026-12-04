@@ -15,8 +15,9 @@ R A N K  A L G O R I T H M  R O U T I N E S
  * and every row the backward pass leaves without a pivot is already zero.
  *
  * Row k is used as column k of the transpose, which has the same rank; the bits of a
- * 32-bit half are the transpose's rows, so a pivot needs no row swap. The two matrices go
- * through the elimination together because each step waits on the one before it.
+ * 32-bit half are the transpose's rows, so a pivot needs no row swap. The elimination is a
+ * chain of dependent steps, so working on two matrices together gives the processor
+ * independent work to overlap.
  */
 void
 computeRanks(const uint64_t *a, const uint64_t *b, int *rankA, int *rankB)

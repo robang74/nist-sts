@@ -14,7 +14,8 @@ double	Pr(int u, double eta);
 static uint64_t	*runBuffer = NULL, *hitBuffer = NULL;
 static long		bufferWords = 0;
 
-/* dst[t] = a[t] & the 64 bits of b that start at bit 64t+s, for t < words */
+/* dst[t] = a[t] & the 64 bits of b that start at bit position 64t+s, for t < words (a, b and
+   dst are packed like epsilonWords, see externs.h) */
 static void
 andShifted(uint64_t *dst, const uint64_t *a, const uint64_t *b, long words, long s)
 {
@@ -30,7 +31,8 @@ andShifted(uint64_t *dst, const uint64_t *a, const uint64_t *b, long words, long
 			dst[t] = a[t] & ((p[t] << r) | (p[t+1] >> (64 - r)));
 }
 
-/* Packed array with bit p set when bits p .. p+m-1 of the stream are all ones (m >= 1) */
+/* Packed array (laid out like epsilonWords) whose bit at position p is set when stream bits
+   p .. p+m-1 are all ones (m >= 1) */
 static const uint64_t *
 onesWindows(int n, int m)
 {

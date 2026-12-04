@@ -10,7 +10,8 @@
                     B L O C K  F R E Q U E N C Y  T E S T
  * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * */
 
-/* Ones before bit p of the stream, for a p that never decreases between calls */
+/* onesBefore(c, p) returns the number of ones in stream bits 0 .. p-1. c remembers how many
+   whole words it has already summed, so p must not decrease from one call to the next. */
 typedef struct {
 	long	words;		/* whole words counted so far */
 	long	ones;		/* ones in them */
