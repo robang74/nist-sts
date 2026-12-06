@@ -1,3 +1,7 @@
+#
+# (c) 2026, Roberto A. Foglietta <roberto.foglietta@gmail.com>, MIT license
+#
+
 CC = /usr/bin/gcc
 GCCFLAGS = -c -Wall -O3 -Wno-unused-result
 ROOTDIR = .
