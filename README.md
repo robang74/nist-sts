@@ -2,6 +2,8 @@
 
 > [!NOTE]
 >
+> The seven commits behind have already been integrated within the dual branches paradigm instead of accepting two have two different builds for the same projects, when potentially the same project can be built in many ways against different libraries.
+> 
 > The `uchaosys` branch integrates the Andrei Balan's 200x speed-up [patch](speed-up-assess.patch), read [here](speed-up-assess.md) about it, and the second [round](https://github.com/AndreiBalan-dev/NIST-Statistical-Test-Suite/commit/3bc7e02b2192158fefc3b521e6d280203cc8d62b) of changes mainly for better commenting the code.
 >
 > Moreover, includes this [fix](https://github.com/robang74/nist-sts/commit/3df530304e5546469ac37c7a261a0cce07cf455a) about default OT(`m=9, M=1032`) uses the reference probabilities initialized in `pi[]`, as per NIST documentation, instead the recalculated ones.
